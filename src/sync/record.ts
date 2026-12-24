@@ -65,7 +65,12 @@ export function createSessionRecordStore(storage: Plugin.Context["storage"]): {
 
 export function buildCheckpoints(
   prompt: LanguageModelV3Prompt,
-  _reply: readonly (LanguageModelV3TextPart | LanguageModelV3ToolCallPart)[],
+  reply: readonly (LanguageModelV3TextPart | LanguageModelV3ToolCallPart)[],
 ): SessionCheckpoint[] {
-  return groups(prompt).map((group) => ({ hash: group.hash }))
+  const checkpoints = groups(prompt).map((group) => ({ hash: group.hash }))
+  if (reply.length > 0) {
+    const replyGroup = groups([{ role: "assistant", content: [...reply] }])[0]
+    if (replyGroup) checkpoints.push({ hash: replyGroup.hash })
+  }
+  return checkpoints
 }

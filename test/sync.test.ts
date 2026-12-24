@@ -266,11 +266,19 @@ describe("fingerprint groups & isToolMedia", () => {
     expect(isToolMedia(mixed)).toBe(false)
   })
 
-  test("buildCheckpoints returns group hashes matching groups(prompt)", () => {
+  test("buildCheckpoints appends reply group hash when reply is non-empty and omits it when reply is empty", () => {
     const prompt: LanguageModelV3Prompt = [user("u1"), assistant("a1"), user("u2")]
-    const cps = buildCheckpoints(prompt, [{ type: "text", text: "ignored reply arg" }])
-    expect(cps).toEqual(groups(prompt).map((g) => ({ hash: g.hash })))
-    expect(cps).toHaveLength(3)
+    const reply = [
+      { type: "text" as const, text: "reply from agy" },
+      { type: "tool-call" as const, toolCallId: "tc1", toolName: "bash", input: { command: "ls" } },
+    ]
+    const cps = buildCheckpoints(prompt, reply)
+    expect(cps).toEqual(groups([...prompt, { role: "assistant", content: reply }]).map((g) => ({ hash: g.hash })))
+    expect(cps).toHaveLength(4)
+
+    // Interrupted aborts pass reply: [] so the incomplete assistant group is NOT in saved history.
+    expect(buildCheckpoints(prompt, [])).toEqual(groups(prompt).map((g) => ({ hash: g.hash })))
+    expect(buildCheckpoints(prompt, [])).toHaveLength(3)
   })
 })
 
@@ -301,6 +309,43 @@ describe("decideSync", () => {
     const record = makeRecord(base)
     const prompt: LanguageModelV3Prompt = [...base, user("u2"), user("u2 second part")]
     expect(decideSync(prompt, record)).toEqual({ kind: "continue", start: 3 })
+  })
+
+  test("completed turn round-trip via buildCheckpoints(prompt, reply) continues cleanly with raw latest user only", () => {
+    const turn1Prompt: LanguageModelV3Prompt = [user("u1 question")]
+    const reply = [{ type: "text" as const, text: "a1 from agy" }]
+    const history = buildCheckpoints(turn1Prompt, reply)
+    expect(history).toHaveLength(2)
+
+    const record: SessionRecord = {
+      acpSessionId: "acp-roundtrip",
+      systemHash: "s",
+      toolsHash: "t",
+      history,
+    }
+    const replyAsAssistantMsg: LanguageModelV3Message = { role: "assistant", content: reply }
+    const prompt: LanguageModelV3Prompt = [...turn1Prompt, replyAsAssistantMsg, user("u2 next question")]
+    const decision = decideSync(prompt, record)
+    expect(decision).toEqual({ kind: "continue", start: 2 })
+
+    const blocks = buildPromptBlocksFromSlice(prompt, decision.start)
+    expect(blocks).toEqual([{ type: "text", text: "u2 next question" }])
+    expect(blocks.some((b) => b.type === "text" && b.text.includes("<conversation-checkpoint>"))).toBe(false)
+
+    // Chain into turn 2 completion and turn 3 continuation.
+    const turn2Prompt: LanguageModelV3Prompt = [...turn1Prompt, replyAsAssistantMsg, user("u2 next question")]
+    const reply2 = [{ type: "text" as const, text: "a2 from agy" }]
+    const record2: SessionRecord = { ...record, history: buildCheckpoints(turn2Prompt, reply2) }
+    const turn3Prompt: LanguageModelV3Prompt = [
+      ...turn2Prompt,
+      { role: "assistant", content: reply2 },
+      user("u3 third question"),
+    ]
+    const decision3 = decideSync(turn3Prompt, record2)
+    expect(decision3).toEqual({ kind: "continue", start: 4 })
+    expect(buildPromptBlocksFromSlice(turn3Prompt, decision3.start)).toEqual([
+      { type: "text", text: "u3 third question" },
+    ])
   })
 
   test("catch-up when non-ACP assistant/tool turns follow matched prefix", () => {
@@ -352,9 +397,13 @@ describe("decideSync", () => {
         { role: "assistant", content: [{ type: "reasoning", text: "partial thought" }, { type: "text", text: "partial reply" }] },
         user("u3 new input"),
       ]
+      expect(interruptedRecord.history).toEqual(buildCheckpoints(turn2Prompt, []))
       const decision = decideSync(prompt, interruptedRecord)
       expect(decision).toEqual({ kind: "continue", start: 4 })
       expect(prompt[decision.start]).toEqual(user("u3 new input"))
+      expect(buildPromptBlocksFromSlice(prompt, decision.start)).toEqual([
+        { type: "text", text: "u3 new input" },
+      ])
     })
 
     test("partial assistant reply containing tool-call + new user turn -> changed", () => {
@@ -562,6 +611,66 @@ describe("buildPromptBlocksFromSlice", () => {
     expect(blocks[0]!.type === "text" && blocks[0]!.text.includes("</conversation-checkpoint>")).toBe(true)
 
     expect(buildPromptBlocksFromSlice([], 0)).toEqual([{ type: "text", text: "Continue." }])
+  })
+
+  test("catch-up slice ending in non-user group keeps both user and assistant inside checkpoint with nothing dropped", () => {
+    const prompt: LanguageModelV3Prompt = [
+      user("asked other model"),
+      assistant("other model reply"),
+    ]
+    const blocks = buildPromptBlocksFromSlice(prompt, 0)
+    expect(blocks).toHaveLength(1)
+    const checkpoint = blocks[0]!
+    expect(checkpoint.type).toBe("text")
+    if (checkpoint.type !== "text") throw new Error("expected checkpoint text block")
+    expect(checkpoint.text.startsWith("<conversation-checkpoint>\n")).toBe(true)
+    expect(checkpoint.text.endsWith("\n</conversation-checkpoint>")).toBe(true)
+    expect(checkpoint.text).toContain("asked other model")
+    expect(checkpoint.text).toContain("other model reply")
+    // Nothing outside the checkpoint block re-presents the already-answered user message raw.
+    expect(blocks.filter((b) => b.type === "text" && b.text === "asked other model")).toEqual([])
+  })
+
+  test("catch-up slice [user1, assistant1, user2] puts prior turns in checkpoint and user2 raw after it", () => {
+    const prompt: LanguageModelV3Prompt = [
+      user("asked other model"),
+      assistant("other model reply"),
+      user("u_new"),
+    ]
+    const blocks = buildPromptBlocksFromSlice(prompt, 0)
+    expect(blocks).toHaveLength(2)
+    const checkpoint = blocks[0]!
+    expect(checkpoint.type).toBe("text")
+    if (checkpoint.type !== "text") throw new Error("expected checkpoint text block")
+    expect(checkpoint.text).toContain("asked other model")
+    expect(checkpoint.text).toContain("other model reply")
+    expect(checkpoint.text).not.toContain("u_new")
+    expect(blocks[1]).toEqual({ type: "text", text: "u_new" })
+  })
+
+  test("end-to-end catch-up decision when non-ACP turns end in assistant does not drop the unseen reply", () => {
+    const basePrompt: LanguageModelV3Prompt = [user("u0")]
+    const reply0 = [{ type: "text" as const, text: "a0 from agy" }]
+    const record: SessionRecord = {
+      acpSessionId: "acp-e2e",
+      systemHash: "s",
+      toolsHash: "t",
+      history: buildCheckpoints(basePrompt, reply0),
+    }
+    const prompt: LanguageModelV3Prompt = [
+      user("u0"),
+      { role: "assistant", content: reply0 },
+      user("asked other model"),
+      assistant("other model reply"),
+    ]
+    const decision = decideSync(prompt, record)
+    expect(decision).toEqual({ kind: "catch-up", start: 2 })
+    const blocks = buildPromptBlocksFromSlice(prompt, decision.start)
+    expect(blocks).toHaveLength(1)
+    const checkpoint = blocks[0]!
+    expect(checkpoint.type === "text" && checkpoint.text.includes("<conversation-checkpoint>")).toBe(true)
+    expect(checkpoint.type === "text" && checkpoint.text.includes("asked other model")).toBe(true)
+    expect(checkpoint.type === "text" && checkpoint.text.includes("other model reply")).toBe(true)
   })
 })
 

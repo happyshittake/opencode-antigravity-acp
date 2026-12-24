@@ -149,14 +149,13 @@ export function buildPromptBlocksFromSlice(
   options?: { readonly maxCatchUpChars?: number },
 ): AcpContentBlock[] {
   const slice = prompt.slice(start)
-  const lastUserGroup = groups(slice).findLast((group) => group.role === "user")
-  const splitIndex = lastUserGroup ? lastUserGroup.start : slice.length
+  const splitIndex = groups(slice).findLast((group) => group.role !== "user")?.end ?? 0
 
   const priorLines = slice
     .slice(0, splitIndex)
     .map(formatHistoricalMessage)
     .filter((line) => line.length > 0)
-  const trailingMessages = lastUserGroup ? slice.slice(splitIndex) : []
+  const trailingMessages = slice.slice(splitIndex)
 
   const maxChars = Math.max(0, options?.maxCatchUpChars ?? DEFAULT_MAX_CATCH_UP_CHARS)
   const wrap = (lines: readonly string[]) => `${CHECKPOINT_HEADER}${lines.join("\n\n")}${CHECKPOINT_FOOTER}`
