@@ -892,7 +892,34 @@ describe("makePlugin wiring and session hooks", () => {
     expect(calls.remove).toEqual(["s3"])
   })
 
-  test("AcpRpc handlers return legacy state schema (codeModeEnabled false, no effectiveMode) and reload models", async () => {
+  test("AcpRpc schema exposes only the slimmed 4 methods with effectiveMode and no codeModeEnabled", () => {
+    expect(Object.keys(AcpRpc.methods)).toEqual([
+      "getState",
+      "setMode",
+      "resetSession",
+      "reloadModels",
+    ])
+
+    const getStateOut = AcpRpc.methods.getState.output as any
+    expect(Object.keys(getStateOut.properties)).toContain("effectiveMode")
+    expect(Object.keys(getStateOut.properties)).not.toContain("codeModeEnabled")
+    expect(getStateOut.properties.effectiveMode).toEqual({
+      type: "string",
+      enum: ["auto", "accept-edits", "default", "plan"],
+    })
+    expect(getStateOut.required).toContain("effectiveMode")
+    expect(getStateOut.required).not.toContain("codeModeEnabled")
+
+    for (const method of ["setMode", "resetSession"] as const) {
+      const out = AcpRpc.methods[method].output as any
+      expect(out).toBe(getStateOut)
+    }
+    expect((AcpRpc.methods.setMode.input as any).required).toEqual(["sessionID", "mode"])
+    expect((AcpRpc.methods.resetSession.input as any).required).toEqual(["sessionID"])
+    expect((AcpRpc.methods.reloadModels.output as any).required).toEqual(["modelCount"])
+  })
+
+  test("AcpRpc handlers return slimmed session state with effectiveMode and reload models", async () => {
     const { sessions, calls } = makeMockSessions()
     const { registry } = makeMockRegistry(sessions)
     await Effect.runPromise(
@@ -906,10 +933,19 @@ describe("makePlugin wiring and session hooks", () => {
           yield* makePlugin({ registry }).effect(h.ctx)
           const handlers = h.rpcRegistrations[0]!.handlers
 
+          expect(Object.keys(handlers).sort()).toEqual([
+            "getState",
+            "reloadModels",
+            "resetSession",
+            "setMode",
+          ])
+          expect("setCodeMode" in handlers).toBe(false)
+          expect("warmSession" in handlers).toBe(false)
+
           const expectedKeys = [
             "sessionID",
             "mode",
-            "codeModeEnabled",
+            "effectiveMode",
             "starting",
             "acpSessionId",
             "connected",
@@ -920,12 +956,12 @@ describe("makePlugin wiring and session hooks", () => {
             "cooldownUntil",
           ].sort()
 
-          const assertLegacyState = (st: any, sid: string) => {
+          const assertPublicState = (st: any, sid: string) => {
             expect(st.sessionID).toBe(sid)
             expect(Object.keys(st).sort()).toEqual(expectedKeys)
-            expect(st.codeModeEnabled).toBe(false)
-            expect("effectiveMode" in st).toBe(false)
+            expect("codeModeEnabled" in st).toBe(false)
             expect(["auto", "accept-edits", "default", "plan"]).toContain(st.mode)
+            expect(["auto", "accept-edits", "default", "plan"]).toContain(st.effectiveMode)
             expect(typeof st.starting).toBe("boolean")
             expect(st.acpSessionId === null || typeof st.acpSessionId === "string").toBe(true)
             expect(typeof st.connected).toBe("boolean")
@@ -935,29 +971,88 @@ describe("makePlugin wiring and session hooks", () => {
           }
 
           const s1 = yield* handlers.getState({ sessionID: "s1" })
-          assertLegacyState(s1, "s1")
+          assertPublicState(s1, "s1")
+          expect(s1).toEqual(sessions.getState("s1"))
 
           const s2 = yield* handlers.setMode({ sessionID: "s1", mode: "plan" })
-          assertLegacyState(s2, "s1")
-          expect((s2 as any).mode).toBe("plan")
+          assertPublicState(s2, "s1")
+          expect(s2.mode).toBe("plan")
+          expect(s2.effectiveMode).toBe("plan")
           expect(calls.setMode).toEqual([["s1", "plan"]])
 
           const s3 = yield* handlers.resetSession({ sessionID: "s1" })
-          assertLegacyState(s3, "s1")
+          assertPublicState(s3, "s1")
           expect(calls.resetSession).toEqual(["s1"])
-
-          // Temporary shims still typecheck against unchanged src/rpc.ts in Task 8.
-          const s4 = yield* handlers.setCodeMode({ sessionID: "s1", codeModeEnabled: true })
-          assertLegacyState(s4, "s1")
-          expect((s4 as any).codeModeEnabled).toBe(false)
-
-          const s5 = yield* handlers.warmSession({ sessionID: "s1" })
-          assertLegacyState(s5, "s1")
 
           const beforeReloads = h.reloadCount()
           const reloaded = yield* handlers.reloadModels({})
           expect(reloaded).toEqual({ modelCount: 1 })
           expect(h.reloadCount()).toBeGreaterThan(beforeReloads)
+        }),
+      ),
+    )
+  })
+
+  test("getState RPC reports effectiveMode 'plan' when OpenCode primary turn uses the plan agent", async () => {
+    const registry = createSessionRegistry()
+    realRegistries.push(registry)
+    const { createProc } = makeUsageFakeProcFactory(() =>
+      Promise.resolve({
+        stopReason: "end_turn",
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+      }),
+    )
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const h = makeFakePluginCtx({
+            initialStorage: {
+              [CATALOG_KEY]: { models: [TEST_MODEL], updatedAt: Date.now() },
+            },
+          })
+          yield* makePlugin({ registry, createProc }).effect(h.ctx)
+          const handlers = h.rpcRegistrations[0]!.handlers
+          const langHook = h.aisdkHooks.find((x) => x.kind === "language")!
+          const evt: any = {
+            model: { id: "gemini-test", modelID: "gemini-test", providerID: ACP_PROVIDER_ID },
+            sdk: {},
+            options: {},
+          }
+          yield* langHook.fn(evt)
+          const lm = evt.language as AcpLanguageModel
+
+          const before = (yield* handlers.getState({ sessionID: "ses-plan-rpc" })) as any
+          expect(before.mode).toBe("auto")
+          expect(before.effectiveMode).toBe("auto")
+
+          const runTurn = (agent: string, text: string) =>
+            Effect.promise(async () => {
+              const { stream } = await lm.doStream({
+                prompt: [{ role: "user", content: [{ type: "text", text }] }],
+                headers: {
+                  "x-opencode-session-id": "ses-plan-rpc",
+                  "x-opencode-request-kind": "primary",
+                  "x-opencode-agent": agent,
+                },
+              })
+              return drainStream(stream)
+            })
+
+          const planParts = yield* runTurn("plan", "Plan the refactor")
+          expect(planParts.some((p: any) => p.type === "finish")).toBe(true)
+
+          const planState = (yield* handlers.getState({ sessionID: "ses-plan-rpc" })) as any
+          expect(planState.mode).toBe("auto")
+          expect(planState.effectiveMode).toBe("plan")
+          expect(planState.connected).toBe(true)
+          expect("codeModeEnabled" in planState).toBe(false)
+
+          const buildParts = yield* runTurn("build", "Now implement it")
+          expect(buildParts.some((p: any) => p.type === "finish")).toBe(true)
+          const buildState = (yield* handlers.getState({ sessionID: "ses-plan-rpc" })) as any
+          expect(buildState.mode).toBe("auto")
+          expect(buildState.effectiveMode).toBe("auto")
         }),
       ),
     )

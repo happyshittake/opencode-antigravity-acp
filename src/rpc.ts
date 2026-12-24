@@ -5,7 +5,7 @@ export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 export interface AcpSessionState {
   readonly sessionID: string
   readonly mode: AcpMode
-  readonly codeModeEnabled: boolean
+  readonly effectiveMode: AcpMode
   readonly starting: boolean
   readonly acpSessionId: string | null
   readonly connected: boolean
@@ -25,12 +25,17 @@ const sessionIdSchema = {
   additionalProperties: false,
 } as const
 
+const modeSchema = {
+  type: "string",
+  enum: ["auto", "accept-edits", "default", "plan"],
+} as const
+
 const stateSchema = {
   type: "object",
   properties: {
     sessionID: { type: "string" },
-    mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
-    codeModeEnabled: { type: "boolean" },
+    mode: modeSchema,
+    effectiveMode: modeSchema,
     starting: { type: "boolean" },
     acpSessionId: { anyOf: [{ type: "string" }, { type: "null" }] },
     connected: { type: "boolean" },
@@ -43,7 +48,7 @@ const stateSchema = {
   required: [
     "sessionID",
     "mode",
-    "codeModeEnabled",
+    "effectiveMode",
     "starting",
     "acpSessionId",
     "connected",
@@ -68,37 +73,15 @@ export const AcpRpc = Rpc.define({
         type: "object",
         properties: {
           sessionID: { type: "string" },
-          mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
+          mode: modeSchema,
         },
         required: ["sessionID", "mode"],
         additionalProperties: false,
       },
       output: stateSchema,
     },
-    setCodeMode: {
-      input: {
-        type: "object",
-        properties: {
-          sessionID: { type: "string" },
-          codeModeEnabled: { type: "boolean" },
-        },
-        required: ["sessionID", "codeModeEnabled"],
-        additionalProperties: false,
-      },
-      output: stateSchema,
-    },
     resetSession: {
       input: sessionIdSchema,
-      output: stateSchema,
-    },
-    warmSession: {
-      input: {
-        type: "object",
-        properties: {
-          sessionID: { type: "string" },
-        },
-        additionalProperties: false,
-      },
       output: stateSchema,
     },
     reloadModels: {

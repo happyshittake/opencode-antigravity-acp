@@ -3,7 +3,6 @@ import { Effect, Option, type Scope, Stream } from "effect"
 import type { AcpProcess, AcpProcessOptions } from "./acp/client.js"
 import {
   type AcpSessionManager,
-  type AcpSessionPublicState,
   type SessionAttachInput,
   createSessionRegistry,
 } from "./acp/sessions.js"
@@ -11,8 +10,13 @@ import { makeAcpStatus } from "./acp/status.js"
 import { registerAisdk } from "./aisdk.js"
 import { registerInstructions } from "./instructions.js"
 import { registerIntegration } from "./integration.js"
-import { ACP_PROVIDER_ID, getProviderSettings, registerProvider } from "./provider.js"
-import { AcpRpc, type AcpSessionState } from "./rpc.js"
+import {
+  ACP_PROVIDER_ID,
+  getProviderSettings,
+  mergeCatalogModels,
+  registerProvider,
+} from "./provider.js"
+import { AcpRpc } from "./rpc.js"
 import { registerSessionHooks } from "./session-hooks.js"
 
 // Module-level registry so hot reloads within the handover window adopt live `agy acp` processes.
@@ -28,23 +32,6 @@ export interface MakePluginOptions {
   readonly createProc?: (opts: AcpProcessOptions) => AcpProcess
   readonly handoverMs?: number
   readonly idleMs?: number
-}
-
-function toLegacyRpcState(s: AcpSessionPublicState): AcpSessionState {
-  // Pick exact stateSchema keys (additionalProperties: false); omit effectiveMode.
-  return {
-    sessionID: s.sessionID,
-    mode: s.mode,
-    codeModeEnabled: false,
-    starting: s.starting,
-    acpSessionId: s.acpSessionId,
-    connected: s.connected,
-    busy: s.busy,
-    modelCount: s.modelCount,
-    relayedToolCount: s.relayedToolCount,
-    lastError: s.lastError,
-    cooldownUntil: s.cooldownUntil,
-  }
 }
 
 export function makePlugin(options?: MakePluginOptions) {
@@ -110,29 +97,26 @@ export function makePlugin(options?: MakePluginOptions) {
 
         yield* ctx.rpc.register(AcpRpc, {
           getState: (input) =>
-            Effect.sync(() => toLegacyRpcState(sessions.getState(String((input as any).sessionID)))),
+            Effect.sync(() => sessions.getState(String((input as any).sessionID))),
           setMode: (input) =>
             Effect.promise(() =>
               sessions.setMode(String((input as any).sessionID), (input as any).mode),
-            ).pipe(Effect.map(toLegacyRpcState), Effect.orDie),
-          // temporary RPC shims; slimmed in Task 9
-          setCodeMode: (input) =>
-            Effect.sync(() => toLegacyRpcState(sessions.getState(String((input as any).sessionID)))),
+            ).pipe(Effect.orDie),
           resetSession: (input) =>
             Effect.promise(() => sessions.resetSession(String((input as any).sessionID))).pipe(
-              Effect.map(toLegacyRpcState),
               Effect.orDie,
-            ),
-          // temporary RPC shims; slimmed in Task 9
-          warmSession: (input) =>
-            Effect.sync(() =>
-              toLegacyRpcState(sessions.getState(String((input as any).sessionID ?? ""))),
             ),
           reloadModels: () =>
             Effect.gen(function* () {
-              yield* status.refresh()
+              const refreshed = yield* status.refresh()
               yield* ctx.provider.reload()
-              return { modelCount: getModels().length }
+              // currentModels updates asynchronously from status.updates on a background fiber;
+              // merge the fresh probe result directly so modelCount is not stale.
+              const models =
+                refreshed.type === "ready"
+                  ? mergeCatalogModels(refreshed.probe.models, getModels())
+                  : getModels()
+              return { modelCount: models.length }
             }).pipe(Effect.orDie),
         })
       }).pipe(Effect.orDie),

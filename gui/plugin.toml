@@ -1,0 +1,7 @@
+id = "antigravity-acp"
+name = "Antigravity (ACP)"
+version = "0.2.2"
+contract = "1.22"
+entry = "init.ts"
+description = "Approval mode and status for Antigravity ACP sessions"
+capabilities = ["server-rpc"]
