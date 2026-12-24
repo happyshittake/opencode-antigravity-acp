@@ -80,9 +80,9 @@ test("the preamble file override takes precedence over the default, but not off"
   expect(readAcpPreamble(sessionID, directory, home)).toBeUndefined()
 })
 
-test("strips internal control lines after rendering placeholders", () => {
+test("preserves internal control lines after rendering placeholders", () => {
   writeFileSync(preamblePath, "Keep this\n{{DIRECTORY}}\ntools.opencode.session_move()\nKeep this too")
-  expect(readAcpPreamble(sessionID, "/workspace/session_move", home)).toBe("Keep this\nKeep this too")
+  expect(readAcpPreamble(sessionID, "/workspace/session_move", home)).toBe("Keep this\n/workspace/session_move\ntools.opencode.session_move()\nKeep this too")
 })
 
 const text = (value: string) => ({ type: "text", text: value } as const)
