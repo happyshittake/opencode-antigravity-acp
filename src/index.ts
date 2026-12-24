@@ -4,7 +4,7 @@ import type { AcpProcess, AcpProcessOptions } from "./acp/client.js"
 import {
   type AcpSessionManager,
   type SessionAttachInput,
-  createSessionRegistry,
+  getSharedSessionRegistry,
 } from "./acp/sessions.js"
 import { makeAcpStatus } from "./acp/status.js"
 import { registerAisdk } from "./aisdk.js"
@@ -19,8 +19,8 @@ import {
 import { AcpRpc } from "./rpc.js"
 import { registerSessionHooks } from "./session-hooks.js"
 
-// Module-level registry so hot reloads within the handover window adopt live `agy acp` processes.
-export const defaultRegistry = createSessionRegistry()
+// Global registry so genuinely fresh, cache-busted entry modules also adopt live processes.
+export const defaultRegistry = getSharedSessionRegistry()
 
 export interface SessionRegistryLike {
   readonly attach: (input: SessionAttachInput) => Effect.Effect<AcpSessionManager, never, Scope.Scope>

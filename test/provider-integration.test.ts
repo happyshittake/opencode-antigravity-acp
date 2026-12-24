@@ -241,6 +241,38 @@ describe("mergeCatalogModels", () => {
 })
 
 describe("1. registerProvider provider catalog", () => {
+  test("seeds stale fallback models when storage and the active integration connection are empty", async () => {
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fakeStatus = yield* makeFakeStatus()
+          const h = makeFakeCtx()
+          h.activeConnection.current = undefined
+
+          const handle = yield* registerProvider(h.ctx, fakeStatus.service, "gen-fallback-empty")
+          const registered = h.providerRecords.get(ACP_PROVIDER_ID)
+          expect(registered?.provider.activation).toBe("auto")
+          expect(handle.getModels().map((m) => m.id)).toEqual(FALLBACK_MODELS.map((m) => m.id))
+          expect(registered?.models.size).toBe(FALLBACK_MODELS.length)
+          expect(FALLBACK_MODELS.length).toBeGreaterThan(0)
+          for (const fallback of FALLBACK_MODELS) {
+            const emitted = registered?.models.get(fallback.id)
+            expect(emitted?.status).toBe("active")
+            expect(emitted?.variants).toEqual(
+              fallback.variants.map((variant) => ({
+                id: variant.id,
+                settings: { effort: variant.thoughtLevel ?? variant.id },
+              })),
+            )
+          }
+          yield* Effect.sleep("20 millis")
+          expect(fakeStatus.refreshCalls()).toBe(0)
+          expect(h.storageData.has("antigravity-acp:model-catalog:v2")).toBe(false)
+        }),
+      ),
+    )
+  })
+
   test("registers antigravity-acp with activation auto, ACP package, and variant effort settings", async () => {
     await Effect.runPromise(
       Effect.scoped(

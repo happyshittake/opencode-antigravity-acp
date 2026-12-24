@@ -1,6 +1,6 @@
 import { Model, Provider, type Plugin } from "@opencode/plugin/effect"
 import { Effect, Option, Stream, SubscriptionRef, type Scope } from "effect"
-import type { AcpDiscoveredModel } from "./acp/client.js"
+import { FALLBACK_MODELS, type AcpDiscoveredModel } from "./acp/client.js"
 import { resolveAcpConnectionSettings, type AcpConnectionSettings } from "./acp/options.js"
 import type { AcpStatusService } from "./acp/status.js"
 
@@ -134,12 +134,18 @@ export function registerProvider(
     let currentModels: CatalogModel[] = stored?.models ?? []
     let updatedAt = stored?.updatedAt ?? 0
     let seededFromLive = false
+    let seededFromFallback = false
 
     const initialState = yield* SubscriptionRef.get(status.state)
     if (initialState.type === "ready" && initialState.probe.models.length > 0) {
       currentModels = mergeCatalogModels(initialState.probe.models, currentModels)
       updatedAt = Date.now()
       seededFromLive = true
+    }
+    if (currentModels.length === 0) {
+      currentModels = FALLBACK_MODELS.map((model) => ({ ...model }))
+      updatedAt = 0
+      seededFromFallback = true
     }
 
     yield* ctx.provider.transform((editor) => {
@@ -160,7 +166,13 @@ export function registerProvider(
     yield* status.updates.pipe(
       Stream.runForEach((state) =>
         Effect.gen(function* () {
-          const next = mergeCatalogModels(state.probe.models, currentModels)
+          // Fallback entries are a selectable placeholder, not previously discovered
+          // models. The first non-empty live catalog replaces them instead of hiding them.
+          if (seededFromFallback && state.probe.models.length === 0) return
+          const next = seededFromFallback
+            ? mergeCatalogModels(state.probe.models, [])
+            : mergeCatalogModels(state.probe.models, currentModels)
+          seededFromFallback = false
           const changed = catalogSignature(next) !== catalogSignature(currentModels)
           currentModels = next
           updatedAt = Date.now()

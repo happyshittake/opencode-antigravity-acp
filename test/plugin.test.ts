@@ -1064,9 +1064,16 @@ describe("makePlugin wiring and session hooks", () => {
 // ---------------------------------------------------------------------------
 
 describe("Review Focus #5: hot-reload handover and cross-model sanitization", () => {
-  test("disposing scope 1 and mounting scope 2 within handoverMs adopts the live process without a second newSession", async () => {
-    const registry = createSessionRegistry()
-    realRegistries.push(registry)
+  test("cache-busted entry modules share the global registry and adopt the live process without a second newSession", async () => {
+    const suffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`
+    const moduleA = await import(`../src/index.ts?reload_test_a=${suffix}`)
+    const moduleB = await import(`../src/index.ts?reload_test_b=${suffix}`)
+    realRegistries.push(moduleA.defaultRegistry)
+    if (moduleA.defaultRegistry !== moduleB.defaultRegistry) realRegistries.push(moduleB.defaultRegistry)
+
+    expect(moduleA.makePlugin).not.toBe(moduleB.makePlugin)
+    expect(moduleA.defaultRegistry).toBe(moduleB.defaultRegistry)
+    expect((globalThis as any)[Symbol.for("opencode-antigravity-acp.sessionRegistry.v1")]).toBe(moduleA.defaultRegistry)
 
     const procs: any[] = []
     const createProc = (opts: any): AcpProcess => {
@@ -1121,8 +1128,8 @@ describe("Review Focus #5: hot-reload handover and cross-model sanitization", ()
       return p as AcpProcess
     }
 
-    const plugin1 = makePlugin({ registry, createProc, handoverMs: 500 })
-    const plugin2 = makePlugin({ registry, createProc, handoverMs: 500 })
+    const plugin1 = moduleA.makePlugin({ createProc, handoverMs: 500 })
+    const plugin2 = moduleB.makePlugin({ createProc, handoverMs: 500 })
 
     const turn1 = await runPluginStream(plugin1, "s1", [{ role: "user", content: [{ type: "text", text: "first" }] }])
     expect(turn1.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")

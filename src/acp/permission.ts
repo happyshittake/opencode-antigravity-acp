@@ -34,13 +34,15 @@ function denyOutcome(opts: ReadonlyArray<AcpPermissionOption>): AcpPermissionOut
   return optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" }
 }
 
-function isRelayTool(params: AcpPermissionRequestParams): boolean {
-  for (const raw of [params.toolCall?.name, params.toolCall?.title, params.toolCall?.kind]) {
-    if (typeof raw !== "string" || !raw) continue
-    if (raw.startsWith("mcp_oc_") || raw.startsWith("oc_") || raw.startsWith("mcp__oc__")) return true
-    if (raw.includes("mcp_oc_") || raw.includes("mcp__oc__")) return true
+function isRelayTool(
+  params: AcpPermissionRequestParams,
+  isRegisteredRelayTool?: (toolCall: AcpPermissionRequestParams["toolCall"]) => boolean,
+): boolean {
+  const name = params.toolCall?.name
+  if (typeof name !== "string" || !(name.startsWith("mcp_oc_") || name.startsWith("mcp__oc__"))) {
+    return false
   }
-  return false
+  return isRegisteredRelayTool ? isRegisteredRelayTool(params.toolCall) : true
 }
 
 const BASH_NAMES = new Set(["execute", "bash", "run_command", "shell"])
@@ -96,12 +98,13 @@ export async function handleAcpPermissionRequest(input: {
   readonly agent?: string
   readonly configuredMode: AcpMode
   readonly params: AcpPermissionRequestParams
+  readonly isRegisteredRelayTool?: (toolCall: AcpPermissionRequestParams["toolCall"]) => boolean
 }): Promise<AcpPermissionOutcome> {
-  const { ctx, sessionID, agent, configuredMode, params } = input
+  const { ctx, sessionID, agent, configuredMode, params, isRegisteredRelayTool } = input
   const opts = params.options ?? []
 
   // Relayed OpenCode tools enforce OpenCode's own permissions when OpenCode executes them.
-  if (isRelayTool(params)) return allowOutcome(opts)
+  if (isRelayTool(params, isRegisteredRelayTool)) return allowOutcome(opts)
 
   if (resolveEffectiveMode(configuredMode, agent) === "auto") return allowOutcome(opts)
 

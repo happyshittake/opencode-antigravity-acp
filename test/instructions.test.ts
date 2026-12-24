@@ -280,12 +280,41 @@ describe("composeSystemPromptAppend", () => {
 })
 
 describe("extractLateSystemAppend", () => {
-  test("returns only the suffix after snapshot and empty string when absent, empty or reordered", () => {
+  test("returns only the suffix after snapshot and empty string when absent, empty or unanchored", () => {
     const snapshot = "core prompt\n\nAGENTS.md"
     expect(extractLateSystemAppend(snapshot, snapshot)).toBe("")
     expect(extractLateSystemAppend(`${snapshot}\n\nlate plugin`, snapshot)).toBe("late plugin")
     expect(extractLateSystemAppend(snapshot, "")).toBe("")
     expect(extractLateSystemAppend("reordered\n\ncore prompt", snapshot)).toBe("")
+  })
+
+  test("uses the stable trailing instructions block when Code Mode rewrites the core prompt", () => {
+    const corePrompt = "Original OpenCode core prompt before replaceCodeModeParallel."
+    const instructionsText = "Stable repository and plugin instructions that are long enough to anchor."
+    const pluginText = "LATE CODE MODE PLUGIN: preserve these instructions exactly."
+    const snapshot = [corePrompt, instructionsText].join("\n\n")
+    const rewrittenCore = "Code Mode core prompt rewritten with execute-tool parallel calling guidance."
+    const finalJoined = [rewrittenCore, instructionsText, pluginText].join("\n\n")
+
+    expect(extractLateSystemAppend(finalJoined, snapshot)).toBe(pluginText)
+    const append = composeSystemPromptAppend({
+      isPrimaryOrBranch: true,
+      instructions: instructionsText,
+      lateSystemTexts: [extractLateSystemAppend(finalJoined, snapshot)],
+      prompt: [{ role: "system", content: finalJoined }],
+    })
+    expect(countOccurrences(append, pluginText)).toBe(1)
+    expect(countOccurrences(append, instructionsText)).toBe(1)
+    expect(append).not.toContain(corePrompt)
+    expect(append).not.toContain(rewrittenCore)
+  })
+
+  test("recovers late text after a middle system part is mutated", () => {
+    const stableTail = "STABLE FINAL SNAPSHOT BLOCK: this tail remains unchanged."
+    const snapshot = ["core", "middle before mutation", stableTail].join("\n\n")
+    const finalJoined = ["rewritten core", "middle AFTER mutation", stableTail, "late after mutation"].join("\n\n")
+    expect(extractLateSystemAppend(finalJoined, snapshot)).toBe("late after mutation")
+    expect(extractLateSystemAppend(["rewritten core", "middle AFTER mutation", "missing tail", "late"].join("\n\n"), snapshot)).toBe("")
   })
 })
 

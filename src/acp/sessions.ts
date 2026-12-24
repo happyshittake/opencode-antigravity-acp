@@ -279,10 +279,6 @@ function extractToolContentText(update: AcpSessionUpdate): unknown {
   return { status: update.status ?? "completed", title: update.title }
 }
 
-function trailingUserStart(prompt: LanguageModelV3Prompt): number {
-  return groups(prompt).findLast((g) => g.role === "user")?.start ?? 0
-}
-
 // ---------------------------------------------------------------------------
 // Internal state types
 // ---------------------------------------------------------------------------
@@ -329,6 +325,7 @@ interface ActiveTurn {
   lastContextUsed?: number
   lastStepText: string
   lastStepHadNativeTools: boolean
+  readonly nativeReplayMessages: LanguageModelV3Prompt
   completedNativeToolIds: Set<string>
   prompt: LanguageModelV3Prompt
   openCodeToolNames: ReadonlySet<string>
@@ -378,15 +375,18 @@ interface RelayRoute {
   readonly getTurn: () => ActiveTurn | undefined
 }
 
-interface Entry {
+interface ModelModeTracking {
+  lastBaseModelId?: string
+  lastModelId?: string
+  lastModeApplied?: AcpMode
+}
+
+interface Entry extends ModelModeTracking {
   readonly sessionID: string
   readonly lock: Semaphore.Semaphore
   configuredMode: AcpMode
   modeOverridden: boolean
   lastAgent?: string
-  lastBaseModelId?: string
-  lastModelId?: string
-  lastModeApplied?: AcpMode
   systemHash: string
   toolsHash: string
   process?: { proc: AcpProcess; acpSessionId: string }
@@ -415,6 +415,8 @@ interface RegistryState {
   readonly activeSideTurns: Set<ActiveTurn>
   readonly sideProcs: Set<AcpProcess>
   readonly relayServers: Set<McpRelayServer>
+  relayServer?: McpRelayServer
+  relayStart?: Promise<McpRelayServer>
   readonly managers: Set<SessionManagerImpl>
   readonly cooldownsByBucket: Map<CooldownBucket, { until: number; reason: string }>
   readonly intentionallyDisposed: WeakSet<AcpProcess>
@@ -423,6 +425,7 @@ interface RegistryState {
   handoverMs: number
   disposeEntry(entry: Entry, opts?: { closeStreamsOnly?: boolean }): Promise<void>
   disposeSideResources(): Promise<void>
+  stopRelay(): Promise<void>
   detachManager(manager: SessionManagerImpl): Promise<void>
   closeAll(): Promise<void>
 }
@@ -433,8 +436,6 @@ interface RegistryState {
 
 class SessionManagerImpl implements AcpSessionManager {
   readonly directory: string
-  private relayServer?: McpRelayServer
-  private relayStart?: Promise<McpRelayServer>
   private idleMs: number
   private readonly handoverMs: number
   private readonly settlingTimeoutMs: number
@@ -459,29 +460,32 @@ class SessionManagerImpl implements AcpSessionManager {
   }
 
   private get relay(): Promise<McpRelayServer> {
-    if (this.relayServer && !this.registry.relayServers.has(this.relayServer)) {
-      this.relayServer = undefined
-      this.relayStart = undefined
+    const registry = this.registry
+    if (registry.relayServer && !registry.relayServers.has(registry.relayServer)) {
+      registry.relayServer = undefined
+      registry.relayStart = undefined
     }
-    if (!this.relayStart) {
-      this.relayStart = (async () => {
-        if (!this.relayServer) {
+    if (!registry.relayStart) {
+      registry.relayStart = (async () => {
+        if (!registry.relayServer) {
           const server = new McpRelayServer({
-            getTools: (urlKey) => this.registry.relayRoutes.get(urlKey)?.getCatalog().descriptors ?? [],
+            getTools: (urlKey) => registry.relayRoutes.get(urlKey)?.getCatalog().descriptors ?? [],
+            // The handler routes exclusively through shared registry state, so it remains
+            // valid when a later plugin scope adopts this server and its live entries.
             callTool: (urlKey, toolName, args, signal) =>
               this.handleIncomingMcpCall(urlKey, toolName, args, signal),
           })
-          this.relayServer = server
-          this.registry.relayServers.add(server)
+          registry.relayServer = server
+          registry.relayServers.add(server)
         }
-        await this.relayServer.start()
-        return this.relayServer
+        await registry.relayServer.start()
+        return registry.relayServer
       })().catch((err) => {
-        this.relayStart = undefined
+        registry.relayStart = undefined
         throw err
       })
     }
-    return this.relayStart
+    return registry.relayStart
   }
 
   // ---- Public AcpSessionManager API -----------------------------------------
@@ -882,12 +886,17 @@ class SessionManagerImpl implements AcpSessionManager {
       const stream = this.createBoundStream(entry, turn, request.abortSignal, () => {
         this.dispatchPrompt(turn, blocks, {
           onCompletedRecord: (replyText, hadNative) => {
-            const reply = !hadNative && replyText.trim().length > 0 ? [{ type: "text" as const, text: replyText }] : []
+            const history = hadNative
+              ? groups([...turn.prompt, ...turn.nativeReplayMessages]).map((group) => ({ hash: group.hash }))
+              : buildCheckpoints(
+                  turn.prompt,
+                  replyText.trim().length > 0 ? [{ type: "text" as const, text: replyText }] : [],
+                )
             const rec: SessionRecord = {
               acpSessionId,
               systemHash,
               toolsHash,
-              history: buildCheckpoints(turn.prompt, reply),
+              history,
               interrupted: false,
             }
             entry.record = rec
@@ -926,6 +935,7 @@ class SessionManagerImpl implements AcpSessionManager {
       done: false,
       lastStepText: "",
       lastStepHadNativeTools: false,
+      nativeReplayMessages: [],
       completedNativeToolIds: new Set(),
       ...init,
     }
@@ -997,6 +1007,44 @@ class SessionManagerImpl implements AcpSessionManager {
     return { ...record, history }
   }
 
+  private async applyModelAndMode(
+    proc: AcpProcess,
+    sid: string,
+    request: AcpRunRequest,
+    effectiveMode: AcpMode,
+    tracking: ModelModeTracking,
+    freshSessionId: boolean,
+  ): Promise<void> {
+    const foundModel = this.input.getModels().find((m) => m.id === request.modelId)
+    const variantForTarget =
+      request.effort && foundModel?.variants.some((v) => v.id === request.effort)
+        ? request.effort
+        : (request.variant ?? request.effort)
+    const target = resolveAcpModelTarget(this.input.getModels(), request.modelId, variantForTarget)
+
+    if (freshSessionId || tracking.lastModelId !== target.acpModelId) {
+      try {
+        await proc.setModel(sid, target.acpModelId)
+      } catch {
+        await proc.setConfigOption(sid, "model", target.baseModelId).catch(() => {})
+        if (target.thoughtLevel) {
+          await proc.setConfigOption(sid, "thought_level", target.thoughtLevel).catch(() => {})
+        }
+      }
+      if (request.effort && target.thoughtLevel !== request.effort) {
+        await proc.setConfigOption(sid, "thought_level", request.effort).catch(() => {})
+      }
+      tracking.lastModelId = target.acpModelId
+    }
+    tracking.lastBaseModelId = request.modelId
+    if (tracking.lastModeApplied !== effectiveMode) {
+      try {
+        await proc.setMode(sid, effectiveMode)
+        tracking.lastModeApplied = effectiveMode
+      } catch {}
+    }
+  }
+
   private async ensurePrimarySession(
     entry: Entry,
     request: AcpRunRequest,
@@ -1013,36 +1061,6 @@ class SessionManagerImpl implements AcpSessionManager {
   ): Promise<{ proc: AcpProcess; acpSessionId: string; blocks: AcpContentBlock[] }> {
     const cwd = this.directory
     const effectiveMode = resolveEffectiveMode(entry.configuredMode, request.agent)
-    const foundModel = this.input.getModels().find((m) => m.id === request.modelId)
-    const variantForTarget =
-      request.effort && foundModel?.variants.some((v) => v.id === request.effort)
-        ? request.effort
-        : (request.variant ?? request.effort)
-    const target = resolveAcpModelTarget(this.input.getModels(), request.modelId, variantForTarget)
-
-    const applyModelAndMode = async (proc: AcpProcess, sid: string, freshSessionId: boolean) => {
-      if (freshSessionId || entry.lastModelId !== target.acpModelId) {
-        try {
-          await proc.setModel(sid, target.acpModelId)
-        } catch {
-          await proc.setConfigOption(sid, "model", target.baseModelId).catch(() => {})
-          if (target.thoughtLevel) {
-            await proc.setConfigOption(sid, "thought_level", target.thoughtLevel).catch(() => {})
-          }
-        }
-        if (request.effort && target.thoughtLevel !== request.effort) {
-          await proc.setConfigOption(sid, "thought_level", request.effort).catch(() => {})
-        }
-        entry.lastModelId = target.acpModelId
-      }
-      entry.lastBaseModelId = request.modelId
-      if (entry.lastModeApplied !== effectiveMode) {
-        try {
-          await proc.setMode(sid, effectiveMode)
-          entry.lastModeApplied = effectiveMode
-        } catch {}
-      }
-    }
 
     // Case 1: live open ACP session on this entry.
     if (!forceFreshSession && entry.process && !entry.process.proc.isClosed && entry.process.acpSessionId) {
@@ -1061,7 +1079,7 @@ class SessionManagerImpl implements AcpSessionManager {
         entry.lastModelId = undefined
         entry.lastModeApplied = undefined
         entry.relayUrl = mcpServers[0]?.url
-        await applyModelAndMode(proc, newSid, true)
+        await this.applyModelAndMode(proc, newSid, request, effectiveMode, entry, true)
         return {
           proc,
           acpSessionId: newSid,
@@ -1091,23 +1109,34 @@ class SessionManagerImpl implements AcpSessionManager {
           entry.lastModelId = undefined
           entry.lastModeApplied = undefined
           entry.relayUrl = mcpServers[0]?.url
-          await applyModelAndMode(proc, newSid, true)
+          await this.applyModelAndMode(proc, newSid, request, effectiveMode, entry, true)
           return { proc, acpSessionId: newSid, blocks: buildPromptBlocksFromSlice(request.prompt, 0) }
         }
       }
-      await applyModelAndMode(proc, sid, false)
+      await this.applyModelAndMode(proc, sid, request, effectiveMode, entry, false)
       return { proc, acpSessionId: entry.process!.acpSessionId, blocks }
     }
 
     // Case 2: no live session handle (fresh entry, retired, or evicted after handover).
     const proc = await this.spawnReadyProc(entry, request.settings)
     try {
-      // OpenCode session fork (primary with sourceID) when child has no record of its own yet.
+      // Fork only when the parent's persisted ACP history is a usable prefix of
+      // this prompt. Any missed non-user groups are caught up after the fork.
       if (request.sourceID && (!record || record.history.length === 0)) {
         const parentEntry = this.registry.liveEntries.get(request.sourceID)
-        const parentAcpId =
-          parentEntry?.process?.acpSessionId ?? (await this.store.get(request.sourceID))?.acpSessionId
-        if (parentAcpId) {
+        await parentEntry?.recordWrite?.catch(() => {})
+        const parentRecord = parentEntry?.record ?? (await this.store.get(request.sourceID))
+        const parentAcpId = parentEntry?.process?.acpSessionId ?? parentRecord?.acpSessionId
+        const parentDecision = decideSync(
+          request.prompt,
+          parentEntry
+            ? this.recordForSyncDecision(parentEntry, request.prompt, parentRecord)
+            : parentRecord,
+        )
+        if (
+          parentAcpId &&
+          (parentDecision.kind === "continue" || parentDecision.kind === "catch-up")
+        ) {
           try {
             const res = await proc.forkSession({
               sessionId: parentAcpId,
@@ -1123,32 +1152,19 @@ class SessionManagerImpl implements AcpSessionManager {
               entry.lastModelId = undefined
               entry.lastModeApplied = undefined
               entry.relayUrl = mcpServers[0]?.url
-              await applyModelAndMode(proc, forkSid, true)
+              await this.applyModelAndMode(proc, forkSid, request, effectiveMode, entry, true)
               return {
                 proc,
                 acpSessionId: forkSid,
-                blocks: buildPromptBlocksFromSlice(request.prompt, trailingUserStart(request.prompt)),
+                blocks: buildPromptBlocksFromSlice(request.prompt, parentDecision.start),
               }
             }
           } catch (err) {
             if (isQuotaOrApiError(err)) throw err
           }
-          // Fallback: newSession + catch-up.
-          const res = await proc.newSession({ cwd, mcpServers, systemPromptAppend: request.systemPromptAppend })
-          const newSid = String(res.sessionId)
-          entry.process = { proc, acpSessionId: newSid }
-          entry.systemHash = systemHash
-          entry.toolsHash = toolsHash
-          entry.lastModelId = undefined
-          entry.lastModeApplied = undefined
-          entry.relayUrl = mcpServers[0]?.url
-          await applyModelAndMode(proc, newSid, true)
-          return {
-            proc,
-            acpSessionId: newSid,
-            blocks: buildPromptBlocksFromSlice(request.prompt, 0),
-          }
         }
+        // fresh/changed history and unsupported forks fall through to a new ACP
+        // session with the full prompt catch-up below.
       }
 
       const decision = record
@@ -1170,7 +1186,7 @@ class SessionManagerImpl implements AcpSessionManager {
           entry.lastModelId = undefined
           entry.lastModeApplied = undefined
           entry.relayUrl = mcpServers[0]?.url
-          await applyModelAndMode(proc, sid, true)
+          await this.applyModelAndMode(proc, sid, request, effectiveMode, entry, true)
           return { proc, acpSessionId: sid, blocks: buildPromptBlocksFromSlice(request.prompt, decision.start) }
         } catch (err) {
           if (!mayFallBackToNewSession(err)) throw err
@@ -1186,7 +1202,7 @@ class SessionManagerImpl implements AcpSessionManager {
       entry.lastModelId = undefined
       entry.lastModeApplied = undefined
       entry.relayUrl = mcpServers[0]?.url
-      await applyModelAndMode(proc, sid, true)
+      await this.applyModelAndMode(proc, sid, request, effectiveMode, entry, true)
       return { proc, acpSessionId: sid, blocks: buildPromptBlocksFromSlice(request.prompt, 0) }
     } catch (err) {
       this.registry.intentionallyDisposed.add(proc)
@@ -1218,6 +1234,13 @@ class SessionManagerImpl implements AcpSessionManager {
           agent: entry.activeTurn?.agent ?? entry.lastAgent,
           configuredMode: entry.configuredMode,
           params,
+          isRegisteredRelayTool: (toolCall) => {
+            const name = toolCall?.name
+            if (typeof name !== "string") return false
+            const shortName = name.replace(/^mcp_oc_/, "").replace(/^mcp__oc__/, "")
+            const catalog = entry.activeTurn?.relayCatalog ?? entry.relayCatalog
+            return catalog.safeToOriginal.has(name) || catalog.safeToOriginal.has(shortName)
+          },
         }),
       onElicitation: (params) => entry.owner.handleElicitation(entry, params),
       onExit: (code, signal, tail) => {
@@ -1247,8 +1270,13 @@ class SessionManagerImpl implements AcpSessionManager {
     this.assertModelNotCoolingDown(request.modelId)
     const sourceID = request.sourceID ?? request.sessionID
     const parentEntry = sourceID ? this.registry.liveEntries.get(sourceID) : undefined
-    const parentAcpId =
-      parentEntry?.process?.acpSessionId ?? (sourceID ? (await this.store.get(sourceID))?.acpSessionId : undefined)
+    await parentEntry?.recordWrite?.catch(() => {})
+    const parentRecord = parentEntry?.record ?? (sourceID ? await this.store.get(sourceID) : undefined)
+    const parentAcpId = parentEntry?.process?.acpSessionId ?? parentRecord?.acpSessionId
+    const parentDecision = decideSync(
+      request.prompt,
+      parentEntry ? this.recordForSyncDecision(parentEntry, request.prompt, parentRecord) : parentRecord,
+    )
 
     const relayCatalog = buildRelayCatalog(request.tools)
     const openCodeToolNames = new Set(request.tools.map((t) => t.name))
@@ -1273,6 +1301,13 @@ class SessionManagerImpl implements AcpSessionManager {
           agent: holder.turn?.agent ?? request.agent,
           configuredMode: request.settings.mode,
           params,
+          isRegisteredRelayTool: (toolCall) => {
+            const name = toolCall?.name
+            if (typeof name !== "string") return false
+            const shortName = name.replace(/^mcp_oc_/, "").replace(/^mcp__oc__/, "")
+            const catalog = holder.turn?.relayCatalog ?? relayCatalog
+            return catalog.safeToOriginal.has(name) || catalog.safeToOriginal.has(shortName)
+          },
         }),
       onElicitation: (params) =>
         holder.turn ? this.handleElicitationForTurn(holder.turn, params) : Promise.resolve({ action: "decline" }),
@@ -1312,7 +1347,10 @@ class SessionManagerImpl implements AcpSessionManager {
       const toolsHash = relayCatalog.hash
       let blocks: AcpContentBlock[] = []
 
-      if (parentAcpId) {
+      if (
+        parentAcpId &&
+        (parentDecision.kind === "continue" || parentDecision.kind === "catch-up")
+      ) {
         try {
           const res = await tempProc.forkSession({
             sessionId: parentAcpId,
@@ -1321,7 +1359,7 @@ class SessionManagerImpl implements AcpSessionManager {
             systemPromptAppend: request.systemPromptAppend,
           })
           sid = String(res?.sessionId ?? "")
-          if (sid) blocks = buildPromptBlocksFromSlice(request.prompt, trailingUserStart(request.prompt))
+          if (sid) blocks = buildPromptBlocksFromSlice(request.prompt, parentDecision.start)
         } catch (err) {
           if (isQuotaOrApiError(err)) throw err
         }
@@ -1336,6 +1374,17 @@ class SessionManagerImpl implements AcpSessionManager {
         sid = String(res?.sessionId ?? "")
         blocks = buildPromptBlocksFromSlice(request.prompt, 0)
       }
+      if (!sid) throw new Error("side-call session setup returned no sessionId")
+
+      const sideTracking: ModelModeTracking = {}
+      await this.applyModelAndMode(
+        tempProc,
+        sid,
+        request,
+        resolveEffectiveMode(request.settings.mode, request.agent),
+        sideTracking,
+        true,
+      )
 
       const turn = this.newTurn({
         modelId: request.modelId,
@@ -1728,6 +1777,18 @@ class SessionManagerImpl implements AcpSessionManager {
     this.handleTurnUpdate(turn, update)
   }
 
+  private appendNativeReplayText(turn: ActiveTurn, text: string): void {
+    const last = turn.nativeReplayMessages.at(-1)
+    if (last?.role === "assistant" && last.content.length === 1 && last.content[0]?.type === "text") {
+      turn.nativeReplayMessages[turn.nativeReplayMessages.length - 1] = {
+        role: "assistant",
+        content: [{ type: "text", text: last.content[0].text + text }],
+      }
+      return
+    }
+    turn.nativeReplayMessages.push({ role: "assistant", content: [{ type: "text", text }] })
+  }
+
   private handleTurnUpdate(turn: ActiveTurn, update: AcpSessionUpdate): void {
     const kind = update.sessionUpdate
     if (turn.done || turn.abortedOnApiError) return
@@ -1790,6 +1851,7 @@ class SessionManagerImpl implements AcpSessionManager {
         })
       }
       turn.lastStepText += text
+      this.appendNativeReplayText(turn, text)
       this.emitPart(turn, { type: "text-delta", id: turn.openTextId, delta: text })
       return
     }
@@ -1821,6 +1883,18 @@ class SessionManagerImpl implements AcpSessionManager {
             : input,
         )
         turn.nativeToolText.set(callId, `${name}\n${update.title ?? ""}\n${JSON.stringify(rawInput)}`)
+        turn.nativeReplayMessages.push({
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: callId,
+              toolName: displayName,
+              input: JSON.parse(jsonInput),
+              providerExecuted: true,
+            },
+          ],
+        })
         this.emitPart(turn, {
           type: "tool-input-start",
           id: callId,
@@ -1845,11 +1919,25 @@ class SessionManagerImpl implements AcpSessionManager {
         if (status !== "cancelled") turn.completedNativeToolIds.add(callId)
         const isError = status !== "completed"
         const resultPayload = extractToolContentText(update)
+        const nativeResult = (resultPayload ?? { status }) as any
+        turn.nativeReplayMessages.push({
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: callId,
+              toolName: displayName,
+              output: isError
+                ? { type: "text", value: stringifyCompact(nativeResult, Number.POSITIVE_INFINITY) }
+                : { type: "json", value: nativeResult },
+            },
+          ],
+        })
         this.emitPart(turn, {
           type: "tool-result",
           toolCallId: callId,
           toolName: displayName,
-          result: (resultPayload ?? { status }) as any,
+          result: nativeResult,
           isError,
           providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
         })
@@ -1973,11 +2061,18 @@ class SessionManagerImpl implements AcpSessionManager {
     }
 
     const catalog = route.getCatalog()
-    const stripped = mcpToolName.replace(/^mcp_oc_/, "").replace(/^mcp__oc__/, "")
-    const openCodeToolName =
-      catalog.safeToOriginal.get(mcpToolName) ??
-      catalog.safeToOriginal.get(stripped) ??
-      (stripped !== mcpToolName ? stripped : mcpToolName)
+    const openCodeToolName = catalog.safeToOriginal.get(mcpToolName)
+    if (!openCodeToolName || !turn.openCodeToolNames.has(openCodeToolName)) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Relay tool ${mcpToolName} is not an advertised OpenCode tool in this session.`,
+          },
+        ],
+        isError: true,
+      }
+    }
     const toolCallId = `oc_relay_${++turn.partSeq}_${Math.random().toString(36).slice(2, 8)}`
 
     return new Promise<McpCallToolResult>((resolve) => {
@@ -2060,9 +2155,11 @@ class SessionManagerImpl implements AcpSessionManager {
       })
     }
 
-    // Next assistant step begins after these relayed tool calls are answered.
+    // Next assistant step begins after these relayed tool calls are answered. The
+    // continuation prompt now owns any earlier native replay groups.
     turn.lastStepText = ""
     turn.lastStepHadNativeTools = false
+    turn.nativeReplayMessages.length = 0
 
     this.emitPart(turn, {
       type: "finish",
@@ -2322,6 +2419,7 @@ class SessionManagerImpl implements AcpSessionManager {
 }
 
 let sideCallSeq = 0
+const SHARED_SESSION_REGISTRY_SYMBOL = Symbol.for("opencode-antigravity-acp.sessionRegistry.v1")
 
 // ---------------------------------------------------------------------------
 // Registry with module-instance reload handover
@@ -2390,6 +2488,17 @@ export function createSessionRegistry(): {
       // Allow MCP HTTP responses to flush before relay servers are stopped.
       await new Promise((resolve) => setTimeout(resolve, 0))
     },
+    async stopRelay() {
+      for (const server of relayServers) {
+        await server.stop().catch(() => {})
+      }
+      relayServers.clear()
+      state.relayServer = undefined
+      state.relayStart = undefined
+      for (const entry of [...liveEntries.values(), ...handoverEntries.values()]) {
+        entry.relayUrl = undefined
+      }
+    },
     async detachManager(manager) {
       if (manager.detached) return
       manager.detached = true
@@ -2416,10 +2525,7 @@ export function createSessionRegistry(): {
               await state.disposeEntry(entry)
             }
             await state.disposeSideResources()
-            for (const server of relayServers) {
-              await server.stop().catch(() => {})
-            }
-            relayServers.clear()
+            await state.stopRelay()
             relayRoutes.clear()
           })().catch(() => {})
         }, state.handoverMs)
@@ -2447,10 +2553,7 @@ export function createSessionRegistry(): {
         await state.disposeEntry(entry)
       }
       await state.disposeSideResources()
-      for (const server of relayServers) {
-        await server.stop().catch(() => {})
-      }
-      relayServers.clear()
+      await state.stopRelay()
       relayRoutes.clear()
       for (const m of managers) m.detached = true
       managers.clear()
@@ -2487,4 +2590,15 @@ export function createSessionRegistry(): {
       return Effect.promise(() => state.closeAll())
     },
   }
+}
+
+/** A registry shared even by cache-busted evaluations of the plugin entry module. */
+export function getSharedSessionRegistry(): ReturnType<typeof createSessionRegistry> {
+  const existing = Reflect.get(globalThis, SHARED_SESSION_REGISTRY_SYMBOL) as
+    | ReturnType<typeof createSessionRegistry>
+    | undefined
+  if (existing) return existing
+  const registry = createSessionRegistry()
+  Reflect.set(globalThis, SHARED_SESSION_REGISTRY_SYMBOL, registry)
+  return registry
 }

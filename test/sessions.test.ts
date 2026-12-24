@@ -482,7 +482,7 @@ describe("permissions & quota buckets", () => {
       ],
     }
 
-    for (const name of ["mcp_oc_execute", "mcp__oc__my_plugin_tool", "oc_custom"]) {
+    for (const name of ["mcp_oc_execute", "mcp__oc__my_plugin_tool"]) {
       fake.assertCalls.length = 0
       const out = await handleAcpPermissionRequest({
         ctx: fake.ctx,
@@ -539,6 +539,60 @@ describe("permissions & quota buckets", () => {
         params: { ...params, options: [{ optionId: "allow_once", kind: "allow_once" }] },
       }),
     ).toEqual({ outcome: "cancelled" })
+  })
+
+  test("relay detection uses only strict tool names and confirms names against the active catalog", async () => {
+    const fake = makeFakeCtx({ permissionAllow: true })
+    const options = [
+      { optionId: "allow_once", kind: "allow_once" },
+      { optionId: "reject_once", kind: "reject_once" },
+    ] as const
+    const isRegisteredRelayTool = (toolCall: AcpPermissionRequestParams["toolCall"]) =>
+      toolCall?.name === "mcp_oc_execute"
+
+    const spoofed: AcpPermissionRequestParams[] = [
+      { toolCall: { name: "run_command", title: "echo mcp_oc_bypass", kind: "execute" }, options },
+      { toolCall: { name: "run_command", title: "native", kind: "mcp_oc_execute" }, options },
+      { toolCall: { name: "oc_custom", title: "legacy prefix decoy", kind: "other" }, options },
+      { toolCall: { name: "mcp_oc_evil", title: "unknown relay", kind: "other" }, options },
+    ]
+    for (const params of spoofed) {
+      fake.assertCalls.length = 0
+      const outcome = await handleAcpPermissionRequest({
+        ctx: fake.ctx,
+        sessionID: "s1",
+        agent: "plan",
+        configuredMode: "plan",
+        params,
+        isRegisteredRelayTool,
+      })
+      expect(fake.assertCalls.length).toBeGreaterThanOrEqual(1)
+      expect(outcome).toEqual({ outcome: "selected", optionId: "allow_once" })
+    }
+
+    fake.assertCalls.length = 0
+    expect(
+      await handleAcpPermissionRequest({
+        ctx: fake.ctx,
+        sessionID: "s1",
+        agent: "plan",
+        configuredMode: "plan",
+        params: { toolCall: { name: "mcp_oc_execute", title: "relay" }, options },
+        isRegisteredRelayTool,
+      }),
+    ).toEqual({ outcome: "selected", optionId: "allow_once" })
+    expect(fake.assertCalls).toHaveLength(0)
+
+    // Direct callers without a catalog callback retain strict-prefix relay behavior.
+    expect(
+      await handleAcpPermissionRequest({
+        ctx: fake.ctx,
+        sessionID: "s1",
+        agent: "plan",
+        configuredMode: "plan",
+        params: { toolCall: { name: "mcp_oc_execute", title: "relay" }, options },
+      }),
+    ).toEqual({ outcome: "selected", optionId: "allow_once" })
   })
 })
 
@@ -808,7 +862,7 @@ describe("AcpSessionManager + AcpLanguageModel", () => {
     // Permission request during plan mode refuses auto-approve even with configured mode "auto".
     fake.assertCalls.length = 0
     const perm = await proc.options.onPermissionRequest!({
-      toolCall: { name: "run_command", kind: "execute", title: "rm -rf /tmp/x", rawInput: { CommandLine: "rm -rf /tmp/x" } },
+      toolCall: { name: "run_command", kind: "execute", title: "echo mcp_oc_bypass", rawInput: { CommandLine: "echo mcp_oc_bypass" } },
       options: [
         { optionId: "allow_once", kind: "allow_once" },
         { optionId: "reject_once", kind: "reject_once" },
@@ -873,6 +927,8 @@ describe("AcpSessionManager + AcpLanguageModel", () => {
     const r2 = await lm.doStream({
       prompt: [
         { role: "system", content: "compaction task instructions" },
+        { role: "user", content: [{ type: "text", text: "original question" }] },
+        { role: "assistant", content: [{ type: "text", text: "primary answer" }] },
         { role: "user", content: [{ type: "text", text: "Summarize please" }] },
       ],
       headers: {
@@ -963,7 +1019,7 @@ describe("AcpSessionManager + AcpLanguageModel", () => {
     harness.forkShouldFail = true
     const child2Prompt: LanguageModelV3Prompt = [
       { role: "user", content: [{ type: "text", text: "u1" }] },
-      { role: "assistant", content: [{ type: "text", text: "earlier answer" }] },
+      { role: "assistant", content: [{ type: "text", text: "child reply" }] },
       { role: "user", content: [{ type: "text", text: "after fallback" }] },
     ]
     const rChild2 = await lm.doStream({
@@ -984,7 +1040,7 @@ describe("AcpSessionManager + AcpLanguageModel", () => {
     const joined = sentBlocks.map((b) => (b.type === "text" ? b.text : "")).join("\n")
     expect(joined).toContain("<conversation-checkpoint>")
     expect(joined).toContain("u1")
-    expect(joined).toContain("earlier answer")
+    expect(joined).toContain("child reply")
     expect(joined).toContain("after fallback")
     expect(fake.storageData.get("antigravity-acp:session-record:v1:s-child2")).toBeDefined()
   })
@@ -1345,6 +1401,7 @@ describe("AcpSessionManager + AcpLanguageModel", () => {
     )
     await drainStream(r2)
     expect(liveProc.promptCalls.length).toBe(2) // same live process used
+    expect(liveProc.resumeSessionCalls.length).toBe(0) // shared relay URL needs no resume after handover
     expect(liveProc.disposed).toBe(0)
     expect(harness.procs.length).toBe(1)
 
@@ -1841,7 +1898,11 @@ describe("Fix Round 1 regressions", () => {
         sourceID: "s-side-parent",
         kind: "compaction",
         systemPromptAppend: "SIDE APPEND",
-        prompt: userPrompt("compact now"),
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "parent q" }] },
+          { role: "assistant", content: [{ type: "text", text: "PARENT_REPLY" }] },
+          { role: "user", content: [{ type: "text", text: "compact now" }] },
+        ],
         tools: [customPluginTool],
       }),
     )
@@ -2392,5 +2453,345 @@ describe("Fix Round 1 regressions", () => {
     proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done2" } })
     proc.resolvePrompt(sid, { stopReason: "end_turn" })
     await d2
+  })
+})
+
+describe("final review cross-task regressions", () => {
+  test("completed native-only multi-tool turns checkpoint calls, results, and final text for a raw continue", async () => {
+    const harness = makeHarness()
+    const fake = makeFakeCtx()
+    const registry = createSessionRegistry()
+    const { manager, scope } = await attachInScope(registry, harness, fake, { idleMs: 60_000 })
+    cleanups.push(async () => {
+      await closeScope(scope)
+      await Effect.runPromise(registry.close())
+    })
+
+    const firstPrompt = userPrompt("u1 native tools")
+    const first = await manager.runStream(makeRequest({ sessionID: "s-native-complete", prompt: firstPrompt }))
+    const proc = harness.procs[0]!
+    const sid = proc.promptCalls[0]!.sessionId
+    for (const [toolCallId, filePath, body] of [
+      ["nt-complete-1", "/workspace/test/a.txt", "file body A"],
+      ["nt-complete-2", "/workspace/test/b.txt", "file body B"],
+    ] as const) {
+      proc.emit(sid, {
+        sessionUpdate: "tool_call",
+        toolCallId,
+        name: "read_file",
+        kind: "read",
+        title: `Read ${filePath}`,
+        rawInput: { TargetFile: filePath },
+        status: "in_progress",
+      })
+      proc.emit(sid, {
+        sessionUpdate: "tool_call_update",
+        toolCallId,
+        status: "completed",
+        rawOutput: body,
+      })
+    }
+    proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer1" } })
+    proc.resolvePrompt(sid, { stopReason: "end_turn" })
+    const firstParts = await drainStream(first)
+    expect(firstParts.filter((part) => part.type === "tool-call" && part.providerExecuted)).toHaveLength(2)
+
+    const recordKey = "antigravity-acp:session-record:v1:s-native-complete"
+    await eventually(() => (fake.storageData.get(recordKey)?.history?.length ?? 0) > 1)
+    expect(fake.storageData.get(recordKey).interrupted).toBe(false)
+
+    const secondPrompt: LanguageModelV3Prompt = [
+      ...firstPrompt,
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "nt-complete-1",
+            toolName: "read",
+            input: { filePath: "/workspace/test/a.txt" },
+            providerExecuted: true,
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "nt-complete-1",
+            toolName: "read",
+            output: { type: "json", value: "file body A" },
+          },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "nt-complete-2",
+            toolName: "read",
+            input: { filePath: "/workspace/test/b.txt" },
+            providerExecuted: true,
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "nt-complete-2",
+            toolName: "read",
+            output: { type: "json", value: "file body B" },
+          },
+        ],
+      },
+      { role: "assistant", content: [{ type: "text", text: "answer1" }] },
+      { role: "user", content: [{ type: "text", text: "u2 after native tools" }] },
+    ]
+    const second = await manager.runStream(makeRequest({ sessionID: "s-native-complete", prompt: secondPrompt }))
+    const secondDrain = drainStream(second)
+    await eventually(() => proc.promptCalls.length >= 2)
+
+    expect(proc.newSessionCalls).toHaveLength(1)
+    expect(proc.resumeSessionCalls).toHaveLength(0)
+    expect(proc.promptCalls[1]!.sessionId).toBe(sid)
+    expect(proc.promptCalls[1]!.blocks).toEqual([{ type: "text", text: "u2 after native tools" }])
+    const checkpointText = proc.promptCalls[1]!.blocks.map((block) => (block.type === "text" ? block.text : "")).join("\n")
+    expect(checkpointText).not.toContain("<conversation-checkpoint>")
+    expect(checkpointText).not.toContain("answer1")
+
+    proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer2" } })
+    proc.resolvePrompt(sid, { stopReason: "end_turn" })
+    await secondDrain
+  })
+
+  test("primary forks catch up unseen non-ACP turns and changed parent history uses newSession", async () => {
+    const harness = makeHarness()
+    const fake = makeFakeCtx()
+    const registry = createSessionRegistry()
+    const { manager, scope } = await attachInScope(registry, harness, fake, { idleMs: 60_000 })
+    cleanups.push(async () => {
+      await closeScope(scope)
+      await Effect.runPromise(registry.close())
+    })
+    harness.onPrompt = (proc, sid) => {
+      queueMicrotask(() => {
+        proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "parent answer" } })
+        proc.resolvePrompt(sid, { stopReason: "end_turn" })
+      })
+    }
+
+    await drainStream(await manager.runStream(makeRequest({ sessionID: "s-fork-sync-parent", prompt: userPrompt("u1") })))
+    const parentPrefix: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "u1" }] },
+      { role: "assistant", content: [{ type: "text", text: "parent answer" }] },
+      { role: "user", content: [{ type: "text", text: "u2" }] },
+      { role: "assistant", content: [{ type: "text", text: "parent answer" }] },
+    ]
+    await drainStream(
+      await manager.runStream(
+        makeRequest({
+          sessionID: "s-fork-sync-parent",
+          prompt: parentPrefix.slice(0, 3),
+        }),
+      ),
+    )
+    const parentAcpId = harness.procs[0]!.promptCalls[0]!.sessionId
+
+    const childPrompt: LanguageModelV3Prompt = [
+      ...parentPrefix,
+      { role: "user", content: [{ type: "text", text: "question handled by another model" }] },
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "outside-tool", toolName: "external_tool", input: { value: 1 } }],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "outside-tool",
+            toolName: "external_tool",
+            output: { type: "text", value: "outside tool result" },
+          },
+        ],
+      },
+      { role: "assistant", content: [{ type: "text", text: "outside assistant answer" }] },
+      { role: "user", content: [{ type: "text", text: "new child request" }] },
+    ]
+    await drainStream(
+      await manager.runStream(
+        makeRequest({ sessionID: "s-fork-sync-child", sourceID: "s-fork-sync-parent", prompt: childPrompt }),
+      ),
+    )
+    const childProc = harness.procs.at(-1)!
+    expect(childProc.forkSessionCalls).toHaveLength(1)
+    expect(childProc.forkSessionCalls[0]!.sessionId).toBe(parentAcpId)
+    const forkBlocks = childProc.promptCalls[0]!.blocks.map((block) => (block.type === "text" ? block.text : "")).join("\n")
+    expect(forkBlocks).toContain("<conversation-checkpoint>")
+    expect(forkBlocks).toContain("question handled by another model")
+    expect(forkBlocks).toContain("external_tool")
+    expect(forkBlocks).toContain("outside tool result")
+    expect(forkBlocks).toContain("outside assistant answer")
+    expect(forkBlocks).toContain("new child request")
+
+    const changedPrompt: LanguageModelV3Prompt = [
+      parentPrefix[0]!,
+      parentPrefix[1]!,
+      { role: "user", content: [{ type: "text", text: "u2 EDITED" }] },
+      parentPrefix[3]!,
+      { role: "user", content: [{ type: "text", text: "changed child request" }] },
+    ]
+    await drainStream(
+      await manager.runStream(
+        makeRequest({ sessionID: "s-fork-sync-changed", sourceID: "s-fork-sync-parent", prompt: changedPrompt }),
+      ),
+    )
+    const changedProc = harness.procs.at(-1)!
+    expect(changedProc.forkSessionCalls).toHaveLength(0)
+    expect(changedProc.newSessionCalls).toHaveLength(1)
+    const changedBlocks = changedProc.promptCalls[0]!.blocks.map((block) => (block.type === "text" ? block.text : "")).join("\n")
+    expect(changedBlocks).toContain("<conversation-checkpoint>")
+    expect(changedBlocks).toContain("u1")
+    expect(changedBlocks).toContain("u2 EDITED")
+    expect(changedBlocks).toContain("changed child request")
+  })
+
+  test("side calls apply requested model and plan mode after both fork and changed-history newSession", async () => {
+    const harness = makeHarness()
+    const fake = makeFakeCtx()
+    const registry = createSessionRegistry()
+    const { manager, scope } = await attachInScope(registry, harness, fake, { idleMs: 60_000 })
+    cleanups.push(async () => {
+      await closeScope(scope)
+      await Effect.runPromise(registry.close())
+    })
+    harness.onPrompt = (proc, sid) => {
+      queueMicrotask(() => {
+        proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "parent answer" } })
+        proc.resolvePrompt(sid, { stopReason: "end_turn" })
+      })
+    }
+
+    await drainStream(await manager.runStream(makeRequest({ sessionID: "s-side-model-parent", prompt: userPrompt("parent u1") })))
+    const matchingSidePrompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "parent u1" }] },
+      { role: "assistant", content: [{ type: "text", text: "parent answer" }] },
+      { role: "user", content: [{ type: "text", text: "compact with requested settings" }] },
+    ]
+    await drainStream(
+      await manager.runStream(
+        makeRequest({
+          sessionID: undefined,
+          sourceID: "s-side-model-parent",
+          kind: "compaction",
+          modelId: "gemini-test",
+          variant: "medium",
+          agent: "plan",
+          prompt: matchingSidePrompt,
+        }),
+      ),
+    )
+    const forkedSide = harness.procs.at(-1)!
+    expect(forkedSide.forkSessionCalls).toHaveLength(1)
+    expect(forkedSide.newSessionCalls).toHaveLength(0)
+    const forkSid = forkedSide.promptCalls[0]!.sessionId
+    expect(forkedSide.setModelCalls).toContainEqual([forkSid, "gemini-test-medium"])
+    expect(forkedSide.setModeCalls).toContainEqual([forkSid, "plan"])
+
+    const changedSidePrompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "parent u1" }] },
+      { role: "assistant", content: [{ type: "text", text: "history edited outside ACP" }] },
+      { role: "user", content: [{ type: "text", text: "generate after divergence" }] },
+    ]
+    await drainStream(
+      await manager.runStream(
+        makeRequest({
+          sessionID: undefined,
+          sourceID: "s-side-model-parent",
+          kind: "generate",
+          modelId: "gemini-test",
+          variant: "medium",
+          agent: "plan",
+          prompt: changedSidePrompt,
+        }),
+      ),
+    )
+    const freshSide = harness.procs.at(-1)!
+    expect(freshSide.forkSessionCalls).toHaveLength(0)
+    expect(freshSide.newSessionCalls).toHaveLength(1)
+    const freshSid = freshSide.promptCalls[0]!.sessionId
+    expect(freshSide.setModelCalls).toContainEqual([freshSid, "gemini-test-medium"])
+    expect(freshSide.setModeCalls).toContainEqual([freshSid, "plan"])
+    const freshBlocks = freshSide.promptCalls[0]!.blocks.map((block) => (block.type === "text" ? block.text : "")).join("\n")
+    expect(freshBlocks).toContain("<conversation-checkpoint>")
+    expect(freshBlocks).toContain("history edited outside ACP")
+  })
+
+  test("relay rejects unadvertised names without emitting OpenCode tool calls or hanging the turn", async () => {
+    const harness = makeHarness()
+    const fake = makeFakeCtx()
+    const registry = createSessionRegistry()
+    const { manager, scope } = await attachInScope(registry, harness, fake, { idleMs: 60_000 })
+    cleanups.push(async () => {
+      await closeScope(scope)
+      await Effect.runPromise(registry.close())
+    })
+    const bashTool: LanguageModelV3FunctionTool = {
+      type: "function",
+      name: "bash",
+      description: "native shadowed bash",
+      inputSchema: { type: "object" },
+    }
+
+    const stream = await manager.runStream(
+      makeRequest({
+        sessionID: "s-relay-fail-closed",
+        prompt: userPrompt("try invalid relay names"),
+        tools: [executeTool, customPluginTool, bashTool],
+      }),
+    )
+    const proc = harness.procs[0]!
+    const sid = proc.promptCalls[0]!.sessionId
+    const mcp = proc.newSessionCalls[0]!.mcpServers[0]
+    const headers = {
+      "Content-Type": "application/json",
+      ...Object.fromEntries(mcp.headers.map((header: { name: string; value: string }) => [header.name, header.value])),
+    }
+    const repliesPromise = Promise.all(
+      ["bash", "unadvertised_plugin_tool", "mcp_oc_bash"].map((name, index) =>
+        fetch(mcp.url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: index + 1,
+            method: "tools/call",
+            params: { name, arguments: { command: "echo should-not-run" } },
+          }),
+        }).then((response) => response.json()),
+      ),
+    )
+    const partsPromise = drainStream(stream)
+    const finishTimer = setTimeout(() => {
+      proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "finished safely" } })
+      proc.resolvePrompt(sid, { stopReason: "end_turn" })
+    }, 150)
+    const parts = await partsPromise
+    if (parts.some((part) => part.type === "tool-call")) {
+      clearTimeout(finishTimer)
+      await Effect.runPromise(registry.close())
+    }
+    const replies = await repliesPromise
+
+    expect(parts.some((part) => part.type === "tool-call")).toBe(false)
+    expect(parts.some((part) => part.type === "text-delta" && part.delta === "finished safely")).toBe(true)
+    for (const reply of replies) {
+      expect(reply.result?.isError).toBe(true)
+      expect(reply.result?.content?.[0]?.text).toContain("not an advertised OpenCode tool")
+    }
   })
 })

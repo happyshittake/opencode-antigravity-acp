@@ -76,11 +76,19 @@ export function extractLateSystemTexts(prompt: LanguageModelV3Prompt, seenCount?
  */
 export function extractLateSystemAppend(finalSystemText: string, snapshot: string): string {
   if (!snapshot) return ""
-  if (finalSystemText === snapshot) return ""
   if (finalSystemText.startsWith(snapshot)) {
     return finalSystemText.slice(snapshot.length).replace(/^\n\n/, "")
   }
-  return ""
+
+  // Code Mode may rewrite system[0], and other plugins may mutate middle parts. Anchor
+  // on our final stable block so only text appended after the snapshot is recovered.
+  const blocks = snapshot.split("\n\n")
+  const lastBlock = blocks.findLast((block) => block.trim().length > 0) ?? ""
+  const anchor = lastBlock.length >= 20 ? lastBlock : snapshot.slice(-Math.min(snapshot.length, 120))
+  if (!anchor) return ""
+  const index = finalSystemText.lastIndexOf(anchor)
+  if (index === -1) return ""
+  return finalSystemText.slice(index + anchor.length).replace(/^\n\n/, "")
 }
 
 export function composeSystemPromptAppend(input: {
