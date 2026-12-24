@@ -647,6 +647,106 @@ describe("makePlugin wiring and session hooks", () => {
     )
   })
 
+  test("title unwraps OpenCode messagePrompt and conversationPrompt framing and never emits wrapper text", async () => {
+    const { sessions } = makeMockSessions()
+    const { registry } = makeMockRegistry(sessions)
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const h = makeFakePluginCtx()
+          yield* makePlugin({ registry }).effect(h.ctx)
+          const titleHook = getSessionHook(h, "title", ACP_PROVIDER_ID)
+          const runTitle = (text: string) => {
+            const evt: any = {
+              model: { providerID: ACP_PROVIDER_ID, id: "gemini-test" },
+              messages: [{ role: "user", content: [{ type: "text", text }] }],
+            }
+            return titleHook.fn(evt).pipe(Effect.map(() => evt.result))
+          }
+
+          // Exact OpenCode messagePrompt framing (packages/core/src/session/title.ts)
+          expect(
+            yield* runTitle(
+              "Here is the first message of the conversation:\n\n<message>\nFix the login bug\n</message>\n\nReply with only the title.",
+            ),
+          ).toBe("Fix the login bug")
+
+          // messagePrompt with currentTitle variant
+          expect(
+            yield* runTitle(
+              "Here is the first message of the conversation:\n\n<message>\nFix the login bug\n</message>\n\nCurrent title: New session\nReply with only a different title.",
+            ),
+          ).toBe("Fix the login bug")
+
+          // Multi-line user prompt inside wrapper -> clean single-line title
+          expect(
+            yield* runTitle(
+              "Here is the first message of the conversation:\n\n<message>\nFix the login bug\nso users can sign in again\n</message>\n\nReply with only the title.",
+            ),
+          ).toBe("Fix the login bug so users can sign in again")
+
+          // Long prompt inside wrapper caps cleanly at <=60 chars without wrapper leakage or dangling space
+          const longTitle: any = yield* runTitle(
+            `Here is the first message of the conversation:\n\n<message>\n${"Please investigate why the authentication token refresh fails after expiry and breaks sessions ".repeat(3)}\n</message>\n\nReply with only the title.`,
+          )
+          expect(longTitle.length).toBeLessThanOrEqual(60)
+          expect(longTitle.endsWith("...")).toBe(true)
+          expect(longTitle).not.toMatch(/\s\.\.\.$/)
+          expect(longTitle).not.toContain("Here is")
+          expect(longTitle).not.toContain("message")
+
+          // Plain non-wrapper message (defensive) still summarized cleanly; quotes/trailing period stripped
+          expect(yield* runTitle("  Refactor   auth\nmodule  ")).toBe("Refactor auth module")
+          expect(yield* runTitle('"Fix the login bug."')).toBe("Fix the login bug")
+
+          // Non-text / image-only first message still gets local Attachment title
+          const imgEvt: any = {
+            model: { providerID: ACP_PROVIDER_ID },
+            messages: [{ role: "user", content: [{ type: "file", mediaType: "image/png", data: "QUFBQQ==" }] }],
+          }
+          yield* titleHook.fn(imgEvt)
+          expect(imgEvt.result).toBe("Attachment")
+
+          // Wrapper with empty inner <message> -> leaves event.result unset
+          expect(
+            yield* runTitle(
+              "Here is the first message of the conversation:\n\n<message>\n\n</message>\n\nReply with only the title.",
+            ),
+          ).toBeUndefined()
+
+          // conversationPrompt regeneration framing with Original request + Recent conversation
+          const convWrapped =
+            "Here is the conversation so far:\n\n<conversation>\n" +
+            "Original request:\nFix the login bug and add tests\n\n" +
+            "Recent conversation:\nUser: also update docs\n\nAssistant: Sure, working on it\n" +
+            "</conversation>\n\nCurrent title: New session - 2026-12-24T12:00:00.000Z\nReply with only a different title."
+          expect(yield* runTitle(convWrapped)).toBe("Fix the login bug and add tests")
+
+          // conversationPrompt with Original request only
+          expect(
+            yield* runTitle(
+              "Here is the conversation so far:\n\n<conversation>\nOriginal request:\nRefactor auth middleware\n</conversation>\n\nCurrent title: Old\nReply with only a different title.",
+            ),
+          ).toBe("Refactor auth middleware")
+
+          // conversationPrompt containing <user> tag instead of Original request
+          expect(
+            yield* runTitle(
+              "Here is the conversation so far:\n\n<conversation>\n<user>\nRefactor the session hook\n</user>\n</conversation>\n\nCurrent title: Old\nReply with only a different title.",
+            ),
+          ).toBe("Refactor the session hook")
+
+          // conversationPrompt with empty/unusable inner content -> undefined, never wrapper text
+          expect(
+            yield* runTitle(
+              "Here is the conversation so far:\n\n<conversation>\n\n</conversation>\n\nCurrent title: Old\nReply with only a different title.",
+            ),
+          ).toBeUndefined()
+        }),
+      ),
+    )
+  })
+
   test("ACP context hook flags tool-result errors in providerMetadata and native and reaches extractToolResultsFromPrompt", async () => {
     const { sessions } = makeMockSessions()
     const { registry } = makeMockRegistry(sessions)
