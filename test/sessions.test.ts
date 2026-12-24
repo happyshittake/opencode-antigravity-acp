@@ -1807,3 +1807,590 @@ describe("extra edge cases (sync, multi-step relay, fallbacks)", () => {
     await pDrain
   })
 })
+
+describe("Fix Round 1 regressions", () => {
+  test("F1a. side-call (compaction) relayed MCP tool continuation rebinds parked side turn on SAME tempProc", async () => {
+    const harness = makeHarness()
+    const fake = makeFakeCtx()
+    const registry = createSessionRegistry()
+    const { manager, scope } = await attachInScope(registry, harness, fake, { idleMs: 60_000 })
+    cleanups.push(async () => {
+      await closeScope(scope)
+      await Effect.runPromise(registry.close())
+    })
+
+    harness.onPrompt = (proc, sid, blocks) => {
+      if (!blocks.some((b) => b.type === "text" && b.text.includes("compact now"))) {
+        queueMicrotask(() => {
+          proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "PARENT_REPLY" } })
+          proc.resolvePrompt(sid, { stopReason: "end_turn" })
+        })
+      }
+    }
+
+    // Primary session first so compaction has a parent acpSessionId to fork from.
+    const p1 = await manager.runStream(makeRequest({ sessionID: "s-side-parent", prompt: userPrompt("parent q"), tools: [customPluginTool] }))
+    await drainStream(p1)
+    const parentProc = harness.procs[0]!
+    const parentAcpId = parentProc.promptCalls[0]!.sessionId
+
+    // Start compaction side call with tools.
+    const sideStream1 = await manager.runStream(
+      makeRequest({
+        sessionID: undefined,
+        sourceID: "s-side-parent",
+        kind: "compaction",
+        systemPromptAppend: "SIDE APPEND",
+        prompt: userPrompt("compact now"),
+        tools: [customPluginTool],
+      }),
+    )
+    const tempProc = harness.procs.at(-1)!
+    expect(tempProc).not.toBe(parentProc)
+    expect(tempProc.forkSessionCalls[0]?.sessionId).toBe(parentAcpId)
+
+    const mcp = tempProc.forkSessionCalls.at(-1)?.mcpServers?.[0] ?? tempProc.newSessionCalls.at(-1)?.mcpServers?.[0]
+    expect(mcp?.url).toBeDefined()
+    const headers = {
+      "Content-Type": "application/json",
+      ...Object.fromEntries(mcp.headers.map((h: { name: string; value: string }) => [h.name, h.value])),
+    }
+    const mcpCallPromise = fetch(mcp.url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "my_plugin_tool", arguments: { value: 9 } },
+      }),
+    }).then((r) => r.json())
+
+    const s1Parts = await drainStream(sideStream1)
+    const toolCall = s1Parts.find((p) => p.type === "tool-call" && p.toolName === "my_plugin_tool") as Extract<
+      LanguageModelV3StreamPart,
+      { type: "tool-call" }
+    >
+    expect(toolCall).toBeDefined()
+    expect(s1Parts.findLast((p) => p.type === "finish")).toMatchObject({ finishReason: { unified: "tool-calls" } })
+
+    const procsBeforeCont = harness.procs.length
+
+    // Continuation arrives with kind still compaction.
+    const contPrompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "compact now" }] },
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: toolCall.toolCallId, toolName: "my_plugin_tool", input: { value: 9 } }],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: toolCall.toolCallId,
+            toolName: "my_plugin_tool",
+            output: { type: "text", value: "SIDE_MCP_RESULT" },
+          },
+        ],
+      },
+    ]
+    const sideStream2 = await manager.runStream(
+      makeRequest({
+        sessionID: undefined,
+        sourceID: "s-side-parent",
+        kind: "compaction",
+        systemPromptAppend: "SIDE APPEND",
+        prompt: contPrompt,
+        tools: [customPluginTool],
+      }),
+    )
+    const s2Promise = drainStream(sideStream2)
+
+    const mcpReply = await mcpCallPromise
+    expect(mcpReply.result.content[0].text).toBe("SIDE_MCP_RESULT")
+    expect(Boolean(mcpReply.result.isError)).toBe(false)
+    expect(harness.procs.length).toBe(procsBeforeCont) // NO new temp process spawned
+
+    const sideAcpSid = tempProc.promptCalls[0]!.sessionId
+    tempProc.emit(sideAcpSid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "COMPACT_FINAL" } })
+    tempProc.resolvePrompt(sideAcpSid, { stopReason: "end_turn" })
+
+    const s2Parts = await s2Promise
+    expect(s2Parts.some((p) => p.type === "text-delta" && p.delta === "COMPACT_FINAL")).toBe(true)
+    expect(s2Parts.findLast((p) => p.type === "finish")).toMatchObject({ finishReason: { unified: "stop" } })
+    expect(tempProc.promptCalls.length).toBe(1) // single session/prompt on tempProc
+    expect(tempProc.closeSessionCalls).toContain(sideAcpSid)
+    expect(tempProc.disposed).toBeGreaterThanOrEqual(1)
+
+    // Brand-new compaction after old completed must start its own turn (not match stale continuation).
+    harness.onPrompt = (proc, sid) => {
+      queueMicrotask(() => {
+        proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "SECOND_COMPACT" } })
+        proc.resolvePrompt(sid, { stopReason: "end_turn" })
+      })
+    }
+    const freshSide = await manager.runStream(
+      makeRequest({
+        sessionID: undefined,
+        sourceID: "s-side-parent",
+        kind: "compaction",
+        prompt: contPrompt,
+        tools: [customPluginTool],
+      }),
+    )
+    const freshParts = await drainStream(freshSide)
+    expect(freshParts.some((p) => p.type === "text-delta" && p.delta === "SECOND_COMPACT")).toBe(true)
+    expect(harness.procs.length).toBe(procsBeforeCont + 1)
+  }, 15_000)
+
+  test("F1b. side-call parked MCP call and tempProc are cleaned up on registry.close() and on parked prompt error", async () => {
+    const harness = makeHarness()
+    const fake = makeFakeCtx()
+    const registry = createSessionRegistry()
+    const { manager, scope } = await attachInScope(registry, harness, fake, {
+      idleMs: 60_000,
+      handoverMs: 60,
+    })
+    cleanups.push(async () => {
+      await closeScope(scope)
+      await Effect.runPromise(registry.close())
+    })
+
+    const runParkedSide = async (sessionTag: string) => {
+      const stream1 = await manager.runStream(
+        makeRequest({
+          sessionID: undefined,
+          sourceID: undefined,
+          kind: "generate",
+          systemPromptAppend: "SIDE",
+          prompt: userPrompt(sessionTag),
+          tools: [customPluginTool],
+        }),
+      )
+      const tempProc = harness.procs.at(-1)!
+      const mcp = tempProc.newSessionCalls.at(-1)?.mcpServers?.[0]
+      const callPromise = fetch(mcp.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...Object.fromEntries(mcp.headers.map((h: { name: string; value: string }) => [h.name, h.value])),
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 11,
+          method: "tools/call",
+          params: { name: "my_plugin_tool", arguments: { sessionTag } },
+        }),
+      }).then((r) => r.json())
+      const parts1 = await drainStream(stream1)
+      expect(parts1.some((p) => p.type === "tool-call")).toBe(true)
+      return { tempProc, callPromise }
+    }
+
+    // Case A: parked side turn cleaned up on registry.close().
+    const a = await runParkedSide("parked-close")
+    await Effect.runPromise(registry.close())
+    const aReply = await a.callPromise
+    expect(Boolean(aReply.result?.isError)).toBe(true)
+    expect(a.tempProc.closeSessionCalls.length).toBeGreaterThanOrEqual(1)
+    expect(a.tempProc.disposed).toBeGreaterThanOrEqual(1)
+
+    // Case B: parked side turn cleaned up on handover expiry when scope is not re-attached.
+    const reg2 = createSessionRegistry()
+    const fake2 = makeFakeCtx()
+    const { manager: m2, scope: scope2 } = await attachInScope(reg2, harness, fake2, {
+      idleMs: 60_000,
+      handoverMs: 80,
+    })
+    const sideStream = await m2.runStream(
+      makeRequest({
+        sessionID: undefined,
+        sourceID: undefined,
+        kind: "generate",
+        prompt: userPrompt("handover-expiry-side"),
+        tools: [customPluginTool],
+      }),
+    )
+    const bProc = harness.procs.at(-1)!
+    const drainB = drainStream(sideStream).catch(() => [])
+    await closeScope(scope2)
+    expect(bProc.disposed).toBe(0) // still in handover window
+    await eventually(() => bProc.disposed >= 1, 2000)
+    await drainB
+    await Effect.runPromise(reg2.close())
+
+    // Case C: upstream prompt rejection after side tool flush cleans parked turn (pending MCP resolved isError, tempProc disposed).
+    const reg3 = createSessionRegistry()
+    const fake3 = makeFakeCtx()
+    const { manager: m3, scope: scope3 } = await attachInScope(reg3, harness, fake3, { idleMs: 60_000 })
+    cleanups.push(async () => {
+      await closeScope(scope3)
+      await Effect.runPromise(reg3.close())
+    })
+    const cStream1 = await m3.runStream(
+      makeRequest({
+        sessionID: undefined,
+        sourceID: undefined,
+        kind: "generate",
+        prompt: userPrompt("parked-error-side"),
+        tools: [customPluginTool],
+      }),
+    )
+    const cProc = harness.procs.at(-1)!
+    const mcpC = cProc.newSessionCalls.at(-1)?.mcpServers?.[0]
+    const cMcpPromise = fetch(mcpC.url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...Object.fromEntries(mcpC.headers.map((h: { name: string; value: string }) => [h.name, h.value])),
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: { name: "my_plugin_tool", arguments: { x: 1 } },
+      }),
+    }).then((r) => r.json())
+    const cParts1 = await drainStream(cStream1)
+    expect(cParts1.some((p) => p.type === "tool-call")).toBe(true)
+
+    cProc.rejectPrompt(cProc.promptCalls[0]!.sessionId, new Error("upstream broke after tool flush"))
+    const cMcpReply = await cMcpPromise
+    expect(Boolean(cMcpReply.result.isError)).toBe(true)
+    await eventually(() => cProc.disposed >= 1, 2000)
+    expect(cProc.closeSessionCalls.length).toBeGreaterThanOrEqual(1)
+  }, 15_000)
+
+  test("F2a. native tool completed then abort mid-text -> next turn continue on SAME acpSessionId with raw u2", async () => {
+    const harness = makeHarness()
+    const fake = makeFakeCtx()
+    const registry = createSessionRegistry()
+    const { manager, scope } = await attachInScope(registry, harness, fake, { idleMs: 60_000 })
+    cleanups.push(async () => {
+      await closeScope(scope)
+      await Effect.runPromise(registry.close())
+    })
+
+    const lm = new AcpLanguageModel("claude-test", manager, () => DEFAULT_SETTINGS)
+    const ac = new AbortController()
+    const headers = { "x-opencode-session-id": "s-nat-abort", "x-opencode-request-kind": "primary" }
+
+    const res1 = await lm.doStream({ prompt: userPrompt("u1 read file"), headers, abortSignal: ac.signal })
+    const proc = harness.procs[0]!
+    const sid = proc.promptCalls[0]!.sessionId
+
+    // Native read_file starts and COMPLETES.
+    proc.emit(sid, {
+      sessionUpdate: "tool_call",
+      toolCallId: "nt-read",
+      name: "read_file",
+      kind: "read",
+      title: "Read a.txt",
+      rawInput: { TargetFile: "/workspace/test/a.txt" },
+      status: "in_progress",
+    })
+    proc.emit(sid, {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "nt-read",
+      status: "completed",
+      rawOutput: "file body",
+    })
+    // Then agy streams partial text and user aborts mid-text.
+    proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Partial text..." } })
+
+    // Collect stream parts up to abort.
+    const parts1Promise = drainStream(res1.stream)
+    ac.abort()
+    await parts1Promise
+
+    await eventually(() => fake.storageData.get("antigravity-acp:session-record:v1:s-nat-abort")?.interrupted === true)
+
+    // Next turn prompt (both common OpenCode layouts for providerExecuted tool result).
+    const nextPromptSeparate: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "u1 read file" }] },
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: "nt-read", toolName: "read", input: { filePath: "/workspace/test/a.txt" }, providerExecuted: true }],
+      },
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: "nt-read", toolName: "read", output: { type: "json", value: "file body" } }],
+      },
+      { role: "assistant", content: [{ type: "text", text: "Partial text..." }] },
+      { role: "user", content: [{ type: "text", text: "u2 next input" }] },
+    ]
+
+    const res2 = await lm.doStream({ prompt: nextPromptSeparate, headers })
+    const stream2Promise = drainStream(res2.stream)
+    await eventually(() => proc.promptCalls.length >= 2)
+
+    expect(proc.newSessionCalls.length).toBe(1) // NO second newSession
+    expect(proc.promptCalls.at(-1)!.sessionId).toBe(sid) // SAME acpSessionId
+    expect(proc.promptCalls.at(-1)!.blocks).toEqual([{ type: "text", text: "u2 next input" }]) // raw u2 only
+
+    proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } })
+    proc.resolvePrompt(sid, { stopReason: "end_turn" })
+    await stream2Promise
+
+    // Also verify inline providerExecuted tool-result layout on another session.
+    const ac2 = new AbortController()
+    const sInline = "s-nat-inline"
+    const headersInline = { ...headers, "x-opencode-session-id": sInline }
+    const r1i = await lm.doStream({ prompt: userPrompt("u1 inline"), headers: headersInline, abortSignal: ac2.signal })
+    const procI = harness.procs.at(-1)!
+    const sidI = procI.promptCalls[0]!.sessionId
+    procI.emit(sidI, {
+      sessionUpdate: "tool_call",
+      toolCallId: "nt-inline",
+      name: "read_file",
+      kind: "read",
+      rawInput: { TargetFile: "/b.txt" },
+      status: "in_progress",
+    })
+    procI.emit(sidI, { sessionUpdate: "tool_call_update", toolCallId: "nt-inline", status: "completed", rawOutput: "B" })
+    procI.emit(sidI, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Half" } })
+    const d1i = drainStream(r1i.stream)
+    ac2.abort()
+    await d1i
+
+    const r2i = await lm.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "u1 inline" }] },
+        {
+          role: "assistant",
+          content: [
+            { type: "tool-call", toolCallId: "nt-inline", toolName: "read", input: { filePath: "/b.txt" }, providerExecuted: true },
+            { type: "tool-result", toolCallId: "nt-inline", toolName: "read", output: { type: "json", value: "B" } },
+          ],
+        },
+        { role: "assistant", content: [{ type: "text", text: "Half" }] },
+        { role: "user", content: [{ type: "text", text: "u2 inline" }] },
+      ],
+      headers: headersInline,
+    })
+    const d2i = drainStream(r2i.stream)
+    await eventually(() => procI.promptCalls.at(-1)!.blocks.some((b) => b.type === "text" && b.text === "u2 inline"))
+    expect(procI.promptCalls.at(-1)!.sessionId).toBe(sidI)
+    expect(procI.newSessionCalls.length).toBe(1)
+    procI.resolvePrompt(sidI, { stopReason: "end_turn" })
+    await d2i
+  })
+
+  test("F2b. relayed MCP tool completed then abort mid-text -> next turn continue on SAME acpSessionId", async () => {
+    const harness = makeHarness()
+    const fake = makeFakeCtx()
+    const registry = createSessionRegistry()
+    const { manager, scope } = await attachInScope(registry, harness, fake, { idleMs: 60_000 })
+    cleanups.push(async () => {
+      await closeScope(scope)
+      await Effect.runPromise(registry.close())
+    })
+
+    const lm = new AcpLanguageModel("claude-test", manager, () => DEFAULT_SETTINGS)
+    const headers = { "x-opencode-session-id": "s-relay-abort", "x-opencode-request-kind": "primary" }
+    let mcpCall: Promise<any> | undefined
+    harness.onPrompt = (proc) => {
+      if (mcpCall) return
+      const mcp = proc.newSessionCalls.at(-1)?.mcpServers?.[0]
+      if (mcp) {
+        mcpCall = fetch(mcp.url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...Object.fromEntries(mcp.headers.map((h: { name: string; value: string }) => [h.name, h.value])),
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "my_plugin_tool", arguments: {} } }),
+        }).then((r) => r.json())
+      }
+    }
+
+    const r1 = await lm.doStream({ prompt: userPrompt("u1 relay"), headers, tools: [customPluginTool] })
+    const s1 = await drainStream(r1.stream)
+    const call1 = s1.find((p) => p.type === "tool-call") as Extract<LanguageModelV3StreamPart, { type: "tool-call" }>
+    expect(call1).toBeDefined()
+
+    const contPrompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "u1 relay" }] },
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call1.toolCallId, toolName: "my_plugin_tool", input: {} }] },
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: call1.toolCallId, toolName: "my_plugin_tool", output: { type: "text", value: "MCP_OK" } }],
+      },
+    ]
+    const r2 = await lm.doStream({ prompt: contPrompt, headers, tools: [customPluginTool] })
+    const stream2Promise = drainStream(r2.stream)
+    await mcpCall!
+
+    const proc = harness.procs[0]!
+    const sid = proc.promptCalls[0]!.sessionId
+    proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial after relay" } })
+    // Interrupt via manager.cancelTurn to exercise explicit interrupt path too.
+    await Effect.runPromise(manager.cancelTurn("s-relay-abort"))
+    await stream2Promise
+
+    expect(fake.storageData.get("antigravity-acp:session-record:v1:s-relay-abort")?.interrupted).toBe(true)
+
+    const r3 = await lm.doStream({
+      prompt: [
+        ...contPrompt,
+        { role: "assistant", content: [{ type: "text", text: "partial after relay" }] },
+        { role: "user", content: [{ type: "text", text: "u2 after relay" }] },
+      ],
+      headers,
+      tools: [customPluginTool],
+    })
+    const s3Promise = drainStream(r3.stream)
+    await eventually(() => proc.promptCalls.length >= 2)
+    expect(proc.newSessionCalls.length).toBe(1)
+    expect(proc.promptCalls.at(-1)!.sessionId).toBe(sid)
+    expect(proc.promptCalls.at(-1)!.blocks).toEqual([{ type: "text", text: "u2 after relay" }])
+    proc.resolvePrompt(sid, { stopReason: "end_turn" })
+    await s3Promise
+  })
+
+  test("F3. non-live session resume with decideSync 'changed' uses newSession + catch-up, not resumeSession", async () => {
+    const harness = makeHarness()
+    const fake = makeFakeCtx()
+    const registry = createSessionRegistry()
+    const { manager, scope } = await attachInScope(registry, harness, fake, { idleMs: 60_000 })
+    cleanups.push(async () => {
+      await closeScope(scope)
+      await Effect.runPromise(registry.close())
+    })
+
+    harness.onPrompt = (proc, sid, blocks) => {
+      const text = blocks.map((b) => (b.type === "text" ? b.text : "")).join(" ")
+      const ans = text.includes("u1") && !text.includes("u2") ? "a1" : "a2"
+      queueMicrotask(() => {
+        proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ans } })
+        proc.resolvePrompt(sid, { stopReason: "end_turn" })
+      })
+    }
+
+    const p1: LanguageModelV3Prompt = [{ role: "user", content: [{ type: "text", text: "u1" }] }]
+    await drainStream(await manager.runStream(makeRequest({ sessionID: "s-chg", prompt: p1 })))
+
+    const p2: LanguageModelV3Prompt = [
+      ...p1,
+      { role: "assistant", content: [{ type: "text", text: "a1" }] },
+      { role: "user", content: [{ type: "text", text: "u2 original" }] },
+    ]
+    await drainStream(await manager.runStream(makeRequest({ sessionID: "s-chg", prompt: p2 })))
+
+    await Effect.runPromise(manager.retire("s-chg"))
+
+    // User edited u2 (undid a2 and changed u2).
+    const edited: LanguageModelV3Prompt = [
+      ...p1,
+      { role: "assistant", content: [{ type: "text", text: "a1" }] },
+      { role: "user", content: [{ type: "text", text: "u2 EDITED" }] },
+    ]
+    harness.onPrompt = (proc, sid) => {
+      queueMicrotask(() => {
+        proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "fresh ans" } })
+        proc.resolvePrompt(sid, { stopReason: "end_turn" })
+      })
+    }
+    await drainStream(await manager.runStream(makeRequest({ sessionID: "s-chg", prompt: edited })))
+
+    const newProc = harness.procs.at(-1)!
+    expect(newProc.resumeSessionCalls.length).toBe(0) // did NOT resume diverged server history
+    expect(newProc.newSessionCalls.length).toBe(1)
+    const blocks = newProc.promptCalls.at(-1)!.blocks
+    const joined = blocks.map((b) => (b.type === "text" ? b.text : "")).join("\n")
+    expect(joined).toContain("<conversation-checkpoint>")
+    expect(joined).toContain("u2 EDITED")
+  })
+
+  test("F4. idle() and retire() never cancel or dispose busy in-flight turns; cancelTurn does", async () => {
+    const harness = makeHarness()
+    const fake = makeFakeCtx()
+    const registry = createSessionRegistry()
+    const { manager, scope } = await attachInScope(registry, harness, fake, { idleMs: 60_000 })
+    cleanups.push(async () => {
+      await closeScope(scope)
+      await Effect.runPromise(registry.close())
+    })
+
+    const r = await manager.runStream(makeRequest({ sessionID: "s-busy", prompt: userPrompt("long running") }))
+    const proc = harness.procs[0]!
+    const sid = proc.promptCalls[0]!.sessionId
+    const drainPromise = drainStream(r)
+
+    expect(manager.getState("s-busy").busy).toBe(true)
+
+    await Effect.runPromise(manager.idle("s-busy"))
+    await Effect.runPromise(manager.retire("s-busy"))
+
+    expect(proc.cancelCalls.length).toBe(0)
+    expect(proc.disposed).toBe(0)
+    expect(proc.closeSessionCalls.length).toBe(0)
+    expect(proc.pendingPrompts[0]!.settled).toBe(false)
+    expect(manager.getState("s-busy").busy).toBe(true)
+    expect(manager.getState("s-busy").connected).toBe(true)
+
+    // Turn is still able to finish normally.
+    proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "finished fine" } })
+    proc.resolvePrompt(sid, { stopReason: "end_turn" })
+    const parts = await drainPromise
+    expect(parts.some((p) => p.type === "text-delta" && p.delta === "finished fine")).toBe(true)
+    expect(manager.getState("s-busy").busy).toBe(false)
+
+    // cancelTurn explicitly interrupts an active turn (for session.execution.interrupted in Task 8).
+    const r2 = await manager.runStream(
+      makeRequest({
+        sessionID: "s-busy",
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "long running" }] },
+          { role: "assistant", content: [{ type: "text", text: "finished fine" }] },
+          { role: "user", content: [{ type: "text", text: "second prompt" }] },
+        ],
+      }),
+    )
+    const d2 = drainStream(r2)
+    expect(manager.getState("s-busy").busy).toBe(true)
+    await Effect.runPromise(manager.cancelTurn("s-busy"))
+    await d2
+    expect(proc.cancelCalls.length).toBeGreaterThanOrEqual(1)
+    expect(manager.getState("s-busy").busy).toBe(false)
+    await eventually(() => fake.storageData.get("antigravity-acp:session-record:v1:s-busy")?.interrupted === true)
+  })
+
+  test("F4b. short idle timer does not retire a turn that started before timer expiry", async () => {
+    const harness = makeHarness()
+    const fake = makeFakeCtx()
+    const registry = createSessionRegistry()
+    const { manager, scope } = await attachInScope(registry, harness, fake, { idleMs: 70 })
+    cleanups.push(async () => {
+      await closeScope(scope)
+      await Effect.runPromise(registry.close())
+    })
+
+    const r1 = await manager.runStream(makeRequest({ sessionID: "s-idle-safe", prompt: userPrompt("t1") }))
+    const proc = harness.procs[0]!
+    const sid = proc.promptCalls[0]!.sessionId
+    proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done1" } })
+    proc.resolvePrompt(sid, { stopReason: "end_turn" })
+    await drainStream(r1)
+
+    // Start turn 2 well before idle timer (70ms) expires and keep it running past 70ms.
+    const r2 = await manager.runStream(
+      makeRequest({
+        sessionID: "s-idle-safe",
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "t1" }] },
+          { role: "assistant", content: [{ type: "text", text: "done1" }] },
+          { role: "user", content: [{ type: "text", text: "t2" }] },
+        ],
+      }),
+    )
+    const d2 = drainStream(r2)
+    await new Promise((r) => setTimeout(r, 160))
+    expect(proc.disposed).toBe(0)
+    expect(proc.cancelCalls.length).toBe(0)
+    proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done2" } })
+    proc.resolvePrompt(sid, { stopReason: "end_turn" })
+    await d2
+  })
+})

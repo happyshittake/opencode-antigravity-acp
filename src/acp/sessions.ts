@@ -88,6 +88,7 @@ export interface AcpSessionManager {
   readonly directory: string
   runStream(request: AcpRunRequest): Promise<ReadableStream<LanguageModelV3StreamPart>>
   idle(sessionID: string): Effect.Effect<void>
+  cancelTurn(sessionID: string): Effect.Effect<void>
   retire(sessionID: string): Effect.Effect<void>
   remove(sessionID: string): Effect.Effect<void>
   getState(sessionID: string): AcpSessionPublicState
@@ -328,7 +329,7 @@ interface ActiveTurn {
   lastContextUsed?: number
   lastStepText: string
   lastStepHadNativeTools: boolean
-  hadToolActivity: boolean
+  completedNativeToolIds: Set<string>
   prompt: LanguageModelV3Prompt
   openCodeToolNames: ReadonlySet<string>
   relayCatalog: RelayCatalog
@@ -336,6 +337,40 @@ interface ActiveTurn {
   entry?: Entry
   beforeClose?: () => Promise<void>
   onDone?: () => void
+}
+
+function closeTurnStreamCleanly(turn: ActiveTurn, message: string): void {
+  if (turn.done) return
+  turn.done = true
+  turn.interrupted = true
+  if (turn.flushTimer) {
+    clearTimeout(turn.flushTimer)
+    turn.flushTimer = undefined
+  }
+  for (const call of turn.pendingMcpCalls.values()) {
+    if (!call.resolved) {
+      call.resolved = true
+      try {
+        call.abortCleanup?.()
+      } catch {}
+      call.abortCleanup = undefined
+      try {
+        call.resolve({ content: [{ type: "text", text: message }], isError: true })
+      } catch {}
+    }
+  }
+  turn.pendingMcpCalls.clear()
+  turn.dispatchedCallIds.clear()
+  turn.activeNativeTools.clear()
+  const ctrl = turn.controller
+  turn.controller = undefined
+  const cleanup = turn.controllerCleanup
+  turn.controllerCleanup = undefined
+  cleanup?.()
+  turn.bufferedParts.length = 0
+  try {
+    ctrl?.close()
+  } catch {}
 }
 
 interface RelayRoute {
@@ -368,7 +403,7 @@ interface Entry {
   lastTitleSent?: string
   titleUpdating?: boolean
   starting: boolean
-  needsFreshAfterToolAbort: boolean
+  interruptedCompletedToolIds?: Set<string>
   relayUrl?: string
   owner: SessionManagerImpl
 }
@@ -377,6 +412,8 @@ interface RegistryState {
   readonly liveEntries: Map<string, Entry>
   readonly handoverEntries: Map<string, Entry>
   readonly relayRoutes: Map<string, RelayRoute>
+  readonly activeSideTurns: Set<ActiveTurn>
+  readonly sideProcs: Set<AcpProcess>
   readonly relayServers: Set<McpRelayServer>
   readonly managers: Set<SessionManagerImpl>
   readonly cooldownsByBucket: Map<CooldownBucket, { until: number; reason: string }>
@@ -385,6 +422,7 @@ interface RegistryState {
   activeScopes: number
   handoverMs: number
   disposeEntry(entry: Entry, opts?: { closeStreamsOnly?: boolean }): Promise<void>
+  disposeSideResources(): Promise<void>
   detachManager(manager: SessionManagerImpl): Promise<void>
   closeAll(): Promise<void>
 }
@@ -451,8 +489,18 @@ class SessionManagerImpl implements AcpSessionManager {
   async runStream(request: AcpRunRequest): Promise<ReadableStream<LanguageModelV3StreamPart>> {
     request.abortSignal?.throwIfAborted()
 
-    // Side calls (compaction / generate / title) run on a dedicated temporary process fork.
+    // Side calls (compaction / generate / title) run on a dedicated temporary process fork,
+    // unless this is a tool-result continuation for a parked side turn.
     if (request.kind !== "primary") {
+      for (const sideTurn of this.registry.activeSideTurns) {
+        if (sideTurn.done || sideTurn.dispatchedCallIds.size === 0) continue
+        const matched = extractToolResultsFromPrompt(request.prompt, sideTurn.dispatchedCallIds)
+        if (matched.size > 0) {
+          return this.createStandaloneStream(sideTurn, request.abortSignal, (controller) => {
+            this.onContinuationBound(sideTurn, request, matched, controller)
+          })
+        }
+      }
       return this.runSideCall(request)
     }
 
@@ -464,8 +512,9 @@ class SessionManagerImpl implements AcpSessionManager {
     if (existingTurn && !existingTurn.done && existingTurn.dispatchedCallIds.size > 0) {
       const matched = extractToolResultsFromPrompt(request.prompt, existingTurn.dispatchedCallIds)
       if (matched.size > 0) {
+        this.clearIdleTimer(entry)
         return this.createBoundStream(entry, existingTurn, request.abortSignal, (controller) => {
-          this.onContinuationBound(entry, existingTurn, request, matched, controller)
+          this.onContinuationBound(existingTurn, request, matched, controller)
         })
       }
       // Mismatched prompt (user sent new message while tools outstanding): supersede stale turn.
@@ -490,6 +539,12 @@ class SessionManagerImpl implements AcpSessionManager {
   idle(sessionID: string): Effect.Effect<void> {
     return Effect.promise(() =>
       this.doIdle(sessionID).catch(() => {}),
+    )
+  }
+
+  cancelTurn(sessionID: string): Effect.Effect<void> {
+    return Effect.promise(() =>
+      this.doCancelTurn(sessionID).catch(() => {}),
     )
   }
 
@@ -573,7 +628,7 @@ class SessionManagerImpl implements AcpSessionManager {
             e.lastError = null
             e.lastContextUsed = undefined
             e.lastTitleSent = undefined
-            e.needsFreshAfterToolAbort = false
+            e.interruptedCompletedToolIds = undefined
             e.record = undefined
             await this.store.remove(sessionID).catch(() => {})
           }),
@@ -602,7 +657,6 @@ class SessionManagerImpl implements AcpSessionManager {
         openCodeToolNames: new Set(),
         lastError: null,
         starting: false,
-        needsFreshAfterToolAbort: false,
         owner: this,
       }
       this.registry.liveEntries.set(sessionID, e)
@@ -633,17 +687,14 @@ class SessionManagerImpl implements AcpSessionManager {
 
   private async doIdle(sessionID: string): Promise<void> {
     const e = this.registry.liveEntries.get(sessionID)
-    if (!e) return
-    if (e.activeTurn && !e.activeTurn.done) {
-      await this.interruptTurn(e, e.activeTurn, "Session idle", true)
-      return
-    }
-    if (e.process && !e.process.proc.isClosed && e.process.acpSessionId) {
-      try {
-        e.process.proc.notifyCancel(e.process.acpSessionId)
-      } catch {}
-    }
+    if (!e || (e.activeTurn && !e.activeTurn.done)) return
     this.scheduleIdle(e)
+  }
+
+  private async doCancelTurn(sessionID: string): Promise<void> {
+    const e = this.registry.liveEntries.get(sessionID)
+    if (!e || !e.activeTurn || e.activeTurn.done) return
+    await this.interruptTurn(e, e.activeTurn, "Interrupted by user", true)
   }
 
   private async doRetire(sessionID: string): Promise<void> {
@@ -652,10 +703,9 @@ class SessionManagerImpl implements AcpSessionManager {
     await Effect.runPromise(
       e.lock.withPermit(
         Effect.promise(async () => {
+          // Never retire a busy session: idle timers and lifecycle calls leave active turns alone.
+          if (e.activeTurn && !e.activeTurn.done) return
           this.clearIdleTimer(e)
-          if (e.activeTurn && !e.activeTurn.done) {
-            await this.interruptTurn(e, e.activeTurn, "Session retired", true)
-          }
           await e.recordWrite?.catch(() => {})
           if (e.process) {
             const { proc } = e.process
@@ -841,6 +891,7 @@ class SessionManagerImpl implements AcpSessionManager {
               interrupted: false,
             }
             entry.record = rec
+            entry.interruptedCompletedToolIds = undefined
             entry.recordWrite = this.store.set(entry.sessionID, rec).catch(() => {})
           },
         })
@@ -875,9 +926,75 @@ class SessionManagerImpl implements AcpSessionManager {
       done: false,
       lastStepText: "",
       lastStepHadNativeTools: false,
-      hadToolActivity: false,
+      completedNativeToolIds: new Set(),
       ...init,
     }
+  }
+
+  /**
+   * Native tools that completed server-side are already in agy's transcript, so their
+   * OpenCode prompt groups belong in the matched prefix rather than forcing `changed`.
+   * OpenCode's partial text copy is left for decideSync's interrupted skip loop.
+   */
+  private recordForSyncDecision(
+    entry: Entry,
+    prompt: LanguageModelV3Prompt,
+    record?: SessionRecord,
+  ): SessionRecord | undefined {
+    if (!record?.interrupted || !entry.interruptedCompletedToolIds?.size || record.history.length === 0) {
+      return record
+    }
+    const completedIds = entry.interruptedCompletedToolIds
+    const promptGroups = groups(prompt)
+    let matched = 0
+    while (
+      matched < record.history.length &&
+      matched < promptGroups.length &&
+      record.history[matched]!.hash === promptGroups[matched]!.hash
+    ) {
+      matched++
+    }
+    if (matched < record.history.length) return record
+
+    const history = record.history.map((c) => ({ hash: c.hash }))
+    let i = matched
+    while (i < promptGroups.length) {
+      const grp = promptGroups[i]!
+      if (grp.role === "assistant") {
+        const ids = new Set<string>()
+        let hasToolCall = false
+        for (const msg of prompt.slice(grp.start, grp.end)) {
+          if (msg.role !== "assistant") continue
+          for (const part of msg.content) {
+            if (part.type === "tool-call") {
+              hasToolCall = true
+              ids.add(part.toolCallId)
+            } else if (part.type === "tool-result") {
+              ids.add(part.toolCallId)
+            }
+          }
+        }
+        if (!hasToolCall || ![...ids].every((id) => completedIds.has(id))) break
+        history.push({ hash: grp.hash })
+        i++
+        continue
+      }
+      if (grp.role === "tool") {
+        const resultIds: string[] = []
+        for (const msg of prompt.slice(grp.start, grp.end)) {
+          if (msg.role !== "tool") continue
+          for (const part of msg.content) {
+            if (part.type === "tool-result") resultIds.push(part.toolCallId)
+          }
+        }
+        if (resultIds.length === 0 || !resultIds.every((id) => completedIds.has(id))) break
+        history.push({ hash: grp.hash })
+        i++
+        continue
+      }
+      break
+    }
+    return { ...record, history }
   }
 
   private async ensurePrimarySession(
@@ -932,10 +1049,7 @@ class SessionManagerImpl implements AcpSessionManager {
       const proc = entry.process.proc
       const sid = entry.process.acpSessionId
       const hashesChanged = entry.systemHash !== systemHash || entry.toolsHash !== toolsHash
-      const forceFreshByAbort = entry.needsFreshAfterToolAbort
-      const decision = forceFreshByAbort
-        ? ({ kind: "changed", start: 0 } as const)
-        : decideSync(request.prompt, record)
+      const decision = decideSync(request.prompt, this.recordForSyncDecision(entry, request.prompt, record))
 
       if (decision.kind === "changed" || decision.kind === "fresh") {
         const res = await proc.newSession({ cwd, mcpServers, systemPromptAppend: request.systemPromptAppend })
@@ -946,7 +1060,6 @@ class SessionManagerImpl implements AcpSessionManager {
         entry.toolsHash = toolsHash
         entry.lastModelId = undefined
         entry.lastModeApplied = undefined
-        entry.needsFreshAfterToolAbort = false
         entry.relayUrl = mcpServers[0]?.url
         await applyModelAndMode(proc, newSid, true)
         return {
@@ -956,7 +1069,6 @@ class SessionManagerImpl implements AcpSessionManager {
         }
       }
 
-      entry.needsFreshAfterToolAbort = false
       let blocks = buildPromptBlocksFromSlice(request.prompt, decision.start)
       if (hashesChanged || entry.relayUrl !== mcpServers[0]?.url) {
         try {
@@ -1039,8 +1151,10 @@ class SessionManagerImpl implements AcpSessionManager {
         }
       }
 
-      const decision = record ? decideSync(request.prompt, record) : ({ kind: "fresh", start: 0 } as const)
-      if (!forceFreshSession && record?.acpSessionId && decision.kind !== "fresh") {
+      const decision = record
+        ? decideSync(request.prompt, this.recordForSyncDecision(entry, request.prompt, record))
+        : ({ kind: "fresh", start: 0 } as const)
+      if (!forceFreshSession && record?.acpSessionId && decision.kind !== "fresh" && decision.kind !== "changed") {
         const storedId = record.acpSessionId
         try {
           const res = await proc.resumeSession({
@@ -1057,8 +1171,7 @@ class SessionManagerImpl implements AcpSessionManager {
           entry.lastModeApplied = undefined
           entry.relayUrl = mcpServers[0]?.url
           await applyModelAndMode(proc, sid, true)
-          const start = decision.kind === "changed" ? 0 : decision.start
-          return { proc, acpSessionId: sid, blocks: buildPromptBlocksFromSlice(request.prompt, start) }
+          return { proc, acpSessionId: sid, blocks: buildPromptBlocksFromSlice(request.prompt, decision.start) }
         } catch (err) {
           if (!mayFallBackToNewSession(err)) throw err
         }
@@ -1073,7 +1186,6 @@ class SessionManagerImpl implements AcpSessionManager {
       entry.lastModelId = undefined
       entry.lastModeApplied = undefined
       entry.relayUrl = mcpServers[0]?.url
-      entry.needsFreshAfterToolAbort = false
       await applyModelAndMode(proc, sid, true)
       return { proc, acpSessionId: sid, blocks: buildPromptBlocksFromSlice(request.prompt, 0) }
     } catch (err) {
@@ -1143,6 +1255,7 @@ class SessionManagerImpl implements AcpSessionManager {
     const routeKey = `side:${++sideCallSeq}:${Math.random().toString(36).slice(2, 8)}`
 
     const holder: { turn?: ActiveTurn } = {}
+    let sid = ""
     const tempProc = this.createProcFn({
       cwd: this.directory,
       binaryPath: request.settings.binaryPath,
@@ -1164,6 +1277,7 @@ class SessionManagerImpl implements AcpSessionManager {
       onElicitation: (params) =>
         holder.turn ? this.handleElicitationForTurn(holder.turn, params) : Promise.resolve({ action: "decline" }),
     })
+    this.registry.sideProcs.add(tempProc)
 
     try {
       await tempProc.initialize()
@@ -1196,7 +1310,6 @@ class SessionManagerImpl implements AcpSessionManager {
 
       const systemHash = sha256(request.systemPromptAppend)
       const toolsHash = relayCatalog.hash
-      let sid = ""
       let blocks: AcpContentBlock[] = []
 
       if (parentAcpId) {
@@ -1237,6 +1350,7 @@ class SessionManagerImpl implements AcpSessionManager {
         isSideCall: true,
       })
       holder.turn = turn
+      this.registry.activeSideTurns.add(turn)
 
       let cleaned = false
       turn.beforeClose = async () => {
@@ -1244,7 +1358,12 @@ class SessionManagerImpl implements AcpSessionManager {
         cleaned = true
         this.registry.relayRoutes.delete(routeKey)
         await tempProc.closeSession(sid).catch(() => {})
-        void tempProc.dispose().catch(() => {})
+        await tempProc.dispose().catch(() => {})
+        this.registry.sideProcs.delete(tempProc)
+        this.registry.activeSideTurns.delete(turn)
+      }
+      turn.onDone = () => {
+        this.registry.activeSideTurns.delete(turn)
       }
 
       this.registry.relayRoutes.set(routeKey, {
@@ -1257,7 +1376,10 @@ class SessionManagerImpl implements AcpSessionManager {
       })
     } catch (err) {
       this.registry.relayRoutes.delete(routeKey)
-      void tempProc.dispose().catch(() => {})
+      if (holder.turn) this.registry.activeSideTurns.delete(holder.turn)
+      this.registry.sideProcs.delete(tempProc)
+      if (sid) await tempProc.closeSession(sid).catch(() => {})
+      await tempProc.dispose().catch(() => {})
       throw err
     }
   }
@@ -1284,7 +1406,7 @@ class SessionManagerImpl implements AcpSessionManager {
   private createStandaloneStream(
     turn: ActiveTurn,
     abortSignal: AbortSignal | undefined,
-    onStart: () => void,
+    onStart: (controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>) => void,
   ): ReadableStream<LanguageModelV3StreamPart> {
     return this.buildStream(
       turn,
@@ -1293,7 +1415,7 @@ class SessionManagerImpl implements AcpSessionManager {
         turn.controller = stepController
         turn.controllerCleanup = cleanup
       },
-      () => onStart(),
+      onStart,
     )
   }
 
@@ -1348,12 +1470,12 @@ class SessionManagerImpl implements AcpSessionManager {
   }
 
   private onContinuationBound(
-    entry: Entry,
     turn: ActiveTurn,
     request: AcpRunRequest,
     matchedResults: Map<string, { text: string; isError: boolean }>,
     controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>,
   ): void {
+    const entry = turn.entry
     try {
       while (turn.bufferedParts.length > 0) {
         controller.enqueue(turn.bufferedParts.shift()!)
@@ -1691,7 +1813,6 @@ class SessionManagerImpl implements AcpSessionManager {
         const { toolName, input } = mapNativeTool(name, update.kind, rawInput)
         displayName = toolName
         turn.activeNativeTools.set(callId, displayName)
-        turn.hadToolActivity = true
         turn.lastStepHadNativeTools = true
         logNativeTool(name, update.kind, rawInput, displayName)
         const jsonInput = JSON.stringify(
@@ -1721,6 +1842,7 @@ class SessionManagerImpl implements AcpSessionManager {
 
       if (status === "completed" || status === "failed" || status === "error" || status === "cancelled") {
         turn.activeNativeTools.delete(callId)
+        if (status !== "cancelled") turn.completedNativeToolIds.add(callId)
         const isError = status !== "completed"
         const resultPayload = extractToolContentText(update)
         this.emitPart(turn, {
@@ -1919,7 +2041,6 @@ class SessionManagerImpl implements AcpSessionManager {
     for (const call of unsent) {
       call.emittedToOpenCode = true
       turn.dispatchedCallIds.add(call.toolCallId)
-      turn.hadToolActivity = true
       const jsonInput = JSON.stringify(call.args ?? {})
       this.emitPart(turn, {
         type: "tool-input-start",
@@ -2084,34 +2205,9 @@ class SessionManagerImpl implements AcpSessionManager {
 
   private async finishTurnError(turn: ActiveTurn, error: Error, entry?: Entry): Promise<void> {
     if (turn.done) return
-
-    // Parked between tool steps (controller detached after flush): let the incoming
-    // OpenCode tool-result continuation surface the error on its live stream.
-    if (!turn.controller && turn.dispatchedCallIds.size > 0) {
-      turn.promptSettled = true
-      turn.promptError = error
-      if (turn.flushTimer) {
-        clearTimeout(turn.flushTimer)
-        turn.flushTimer = undefined
-      }
-      for (const call of turn.pendingMcpCalls.values()) {
-        if (!call.resolved) {
-          call.resolved = true
-          try {
-            call.abortCleanup?.()
-          } catch {}
-          call.abortCleanup = undefined
-          try {
-            call.resolve({ content: [{ type: "text", text: error.message }], isError: true })
-          } catch {}
-        }
-      }
-      turn.pendingMcpCalls.clear()
-      if (entry) this.scheduleIdle(entry)
-      return
-    }
-
+    const wasParked = !turn.controller
     turn.done = true
+    turn.promptError = error
     this.resolveAllPending(turn, error.message)
     this.closeOpenBlocks(turn)
 
@@ -2123,7 +2219,7 @@ class SessionManagerImpl implements AcpSessionManager {
     if (entry && entry.activeTurn === turn) entry.activeTurn = undefined
     if (turn.beforeClose) await turn.beforeClose().catch(() => {})
     turn.onDone?.()
-    if (entry) this.scheduleIdle(entry)
+    if (entry && !wasParked) this.scheduleIdle(entry)
     try {
       ctrl?.close()
     } catch {}
@@ -2136,8 +2232,6 @@ class SessionManagerImpl implements AcpSessionManager {
     persistRecord: boolean,
   ): Promise<void> {
     if (turn.done) return
-    const hadOpenTool =
-      turn.hadToolActivity || turn.activeNativeTools.size > 0 || turn.dispatchedCallIds.size > 0
 
     if (turn.proc && turn.acpSessionId && !turn.proc.isClosed) {
       try {
@@ -2164,7 +2258,7 @@ class SessionManagerImpl implements AcpSessionManager {
         interrupted: true,
       }
       entry.record = rec
-      entry.needsFreshAfterToolAbort = hadOpenTool
+      entry.interruptedCompletedToolIds = new Set(turn.completedNativeToolIds)
       entry.recordWrite = (entry.recordWrite ?? Promise.resolve())
         .then(() => this.store.set(entry.sessionID, rec))
         .catch(() => {})
@@ -2204,6 +2298,7 @@ class SessionManagerImpl implements AcpSessionManager {
     const ctrl = this.detachController(turn)
     turn.bufferedParts.length = 0
     if (turn.beforeClose) await turn.beforeClose().catch(() => {})
+    turn.onDone?.()
     try {
       ctrl?.close()
     } catch {}
@@ -2212,17 +2307,9 @@ class SessionManagerImpl implements AcpSessionManager {
   // Called via registry non-handover teardown to close open streams without error.
   closeEntryStreamsCleanly(entry: Entry, reason: string): void {
     const turn = entry.activeTurn
-    if (!turn || turn.done) return
-    turn.done = true
-    turn.interrupted = true
-    this.resolveAllPending(turn, reason)
-    turn.activeNativeTools.clear()
-    const ctrl = this.detachController(turn)
-    turn.bufferedParts.length = 0
+    if (!turn) return
+    closeTurnStreamCleanly(turn, reason)
     if (entry.activeTurn === turn) entry.activeTurn = undefined
-    try {
-      ctrl?.close()
-    } catch {}
   }
 
   get idleMsValue(): number {
@@ -2247,6 +2334,8 @@ export function createSessionRegistry(): {
   const liveEntries = new Map<string, Entry>()
   const handoverEntries = new Map<string, Entry>()
   const relayRoutes = new Map<string, RelayRoute>()
+  const activeSideTurns = new Set<ActiveTurn>()
+  const sideProcs = new Set<AcpProcess>()
   const relayServers = new Set<McpRelayServer>()
   const managers = new Set<SessionManagerImpl>()
   const cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>()
@@ -2256,6 +2345,8 @@ export function createSessionRegistry(): {
     liveEntries,
     handoverEntries,
     relayRoutes,
+    activeSideTurns,
+    sideProcs,
     relayServers,
     managers,
     cooldownsByBucket,
@@ -2284,6 +2375,21 @@ export function createSessionRegistry(): {
         await proc.dispose().catch(() => {})
       }
     },
+    async disposeSideResources() {
+      for (const turn of [...activeSideTurns]) {
+        closeTurnStreamCleanly(turn, "Session closed")
+        if (turn.beforeClose) await turn.beforeClose().catch(() => {})
+        turn.onDone?.()
+      }
+      activeSideTurns.clear()
+      for (const proc of [...sideProcs]) {
+        intentionallyDisposed.add(proc)
+        await proc.dispose().catch(() => {})
+      }
+      sideProcs.clear()
+      // Allow MCP HTTP responses to flush before relay servers are stopped.
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    },
     async detachManager(manager) {
       if (manager.detached) return
       manager.detached = true
@@ -2309,6 +2415,7 @@ export function createSessionRegistry(): {
             for (const entry of held) {
               await state.disposeEntry(entry)
             }
+            await state.disposeSideResources()
             for (const server of relayServers) {
               await server.stop().catch(() => {})
             }
@@ -2339,6 +2446,7 @@ export function createSessionRegistry(): {
       for (const entry of all) {
         await state.disposeEntry(entry)
       }
+      await state.disposeSideResources()
       for (const server of relayServers) {
         await server.stop().catch(() => {})
       }
