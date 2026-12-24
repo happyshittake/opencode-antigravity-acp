@@ -7,8 +7,10 @@ import {
   ACP_AGENT_OPTION,
   ACP_INSTRUCTIONS_OPTION,
   ACP_SYSTEM_SEEN_COUNT_OPTION,
+  ACP_SYSTEM_SNAPSHOT_OPTION,
   RUNTIME_INFO_BLOCK,
   composeSystemPromptAppend,
+  extractLateSystemAppend,
   extractLateSystemTexts,
   extractOpenCodeInstructions,
   registerInstructions,
@@ -247,7 +249,7 @@ describe("composeSystemPromptAppend", () => {
     expect(countOccurrences(append, "New block")).toBe(1)
   })
 
-  test("joins all system messages from prompt for standalone utility calls, with fallback when none exist", () => {
+  test("joins all system messages from prompt for standalone utility calls without fallback", () => {
     const prompt: LanguageModelV3Prompt = [
       { role: "system", content: "utility system A" },
       { role: "user", content: [{ type: "text", text: "hello" }] },
@@ -271,9 +273,19 @@ describe("composeSystemPromptAppend", () => {
         lateSystemTexts: ["", "FALLBACK LATE"],
         prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
       }),
-    ).toBe("FALLBACK INSTRUCTIONS\n\nFALLBACK LATE")
+    ).toBe("")
 
     expect(composeSystemPromptAppend({ isPrimaryOrBranch: false, prompt: [] })).toBe("")
+  })
+})
+
+describe("extractLateSystemAppend", () => {
+  test("returns only the suffix after snapshot and empty string when absent, empty or reordered", () => {
+    const snapshot = "core prompt\n\nAGENTS.md"
+    expect(extractLateSystemAppend(snapshot, snapshot)).toBe("")
+    expect(extractLateSystemAppend(`${snapshot}\n\nlate plugin`, snapshot)).toBe("late plugin")
+    expect(extractLateSystemAppend(snapshot, "")).toBe("")
+    expect(extractLateSystemAppend("reordered\n\ncore prompt", snapshot)).toBe("")
   })
 })
 
@@ -303,6 +315,9 @@ describe("registerInstructions", () => {
       expect(event.options[ACP_AGENT_OPTION]).toBe("  You are the build agent.  ")
       expect(event.options[ACP_INSTRUCTIONS_OPTION]).toBe(extractOpenCodeInstructions(system))
       expect(event.options[ACP_SYSTEM_SEEN_COUNT_OPTION]).toBe(system.length)
+      expect(event.options[ACP_SYSTEM_SNAPSHOT_OPTION]).toBe(
+        system.map((p) => p.text).filter(Boolean).join("\n\n"),
+      )
       expect(typeof event.options[ACP_SYSTEM_SEEN_COUNT_OPTION]).toBe("number")
       expect(event.options.temperature).toBe(0.3)
       expect(event.options.existingOption).toBe("untouched")

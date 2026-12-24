@@ -6,6 +6,7 @@ import { ACP_PROVIDER_ID } from "./history-sanitizer.js"
 export const ACP_AGENT_OPTION = "antigravityAgent"
 export const ACP_INSTRUCTIONS_OPTION = "antigravityInstructions"
 export const ACP_SYSTEM_SEEN_COUNT_OPTION = "antigravitySystemSeenCount"
+export const ACP_SYSTEM_SNAPSHOT_OPTION = "antigravitySystemSnapshot"
 
 export const RUNTIME_INFO_BLOCK =
   "<runtime_info>You are running in OpenCode through the Antigravity ACP harness. Mention this only when asked.</runtime_info>"
@@ -68,6 +69,20 @@ export function extractLateSystemTexts(prompt: LanguageModelV3Prompt, seenCount?
   return texts
 }
 
+/**
+ * Late plugin system text appended after our instructions snapshot. OpenCode joins all
+ * system parts into one leading prompt message, so compare against the captured snapshot
+ * rather than system-part indices.
+ */
+export function extractLateSystemAppend(finalSystemText: string, snapshot: string): string {
+  if (!snapshot) return ""
+  if (finalSystemText === snapshot) return ""
+  if (finalSystemText.startsWith(snapshot)) {
+    return finalSystemText.slice(snapshot.length).replace(/^\n\n/, "")
+  }
+  return ""
+}
+
 export function composeSystemPromptAppend(input: {
   readonly isPrimaryOrBranch: boolean
   readonly role?: string
@@ -77,12 +92,9 @@ export function composeSystemPromptAppend(input: {
   readonly prompt: LanguageModelV3Prompt
 }): string {
   if (!input.isPrimaryOrBranch) {
-    const system = input.prompt
-      .filter((message) => message.role === "system")
-      .map((message) => message.content)
-    if (system.length > 0) return system.join("\n\n")
-    return [input.instructions, ...(input.lateSystemTexts ?? [])]
-      .filter((text): text is string => Boolean(text?.trim()))
+    return input.prompt
+      .filter((m) => m.role === "system")
+      .map((m) => m.content)
       .join("\n\n")
   }
 
@@ -112,6 +124,10 @@ export function registerInstructions(ctx: Plugin.Context): Effect.Effect<void, n
             event.options[ACP_AGENT_OPTION] = role
             event.options[ACP_INSTRUCTIONS_OPTION] = extractOpenCodeInstructions(event.system)
             event.options[ACP_SYSTEM_SEEN_COUNT_OPTION] = event.system.length
+            event.options[ACP_SYSTEM_SNAPSHOT_OPTION] = event.system
+              .map((p) => p.text)
+              .filter(Boolean)
+              .join("\n\n")
           }),
         { providerID: ACP_PROVIDER_ID },
       ),

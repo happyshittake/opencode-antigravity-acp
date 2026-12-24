@@ -1,0 +1,2382 @@
+import { createHash } from "node:crypto"
+import type {
+  LanguageModelV3FinishReason,
+  LanguageModelV3FunctionTool,
+  LanguageModelV3Prompt,
+  LanguageModelV3StreamPart,
+  LanguageModelV3ToolResultOutput,
+  LanguageModelV3Usage,
+} from "@ai-sdk/provider"
+import type { Plugin } from "@opencode/plugin/effect"
+import type { SessionRequestKind } from "@opencode/plugin/effect/session"
+import { Effect, Semaphore, type Scope } from "effect"
+import { API_ERROR_ABORT_PATTERN } from "../history-sanitizer.js"
+import { buildPromptBlocksFromSlice } from "../sync/catch-up.js"
+import { decideSync } from "../sync/decide.js"
+import { groups } from "../sync/fingerprint.js"
+import { buildCheckpoints, createSessionRecordStore, type SessionRecord } from "../sync/record.js"
+import { McpRelayServer, type McpCallToolResult } from "../tools/mcp-relay.js"
+import { MCP_SERVER_NAME, buildRelayCatalog, type RelayCatalog } from "../tools/names.js"
+import { ACP_PROVIDER_ID } from "../provider.js"
+import {
+  AcpProcess,
+  isStructuredQuotaError,
+  resolveAcpModelTarget,
+  type AcpContentBlock,
+  type AcpDiscoveredModel,
+  type AcpElicitationRequestParams,
+  type AcpElicitationResponse,
+  type AcpPermissionRequestParams,
+  type AcpProcessOptions,
+  type AcpPromptResult,
+  type AcpSessionUpdate,
+} from "./client.js"
+import { logNativeTool } from "./debug-tools-log.js"
+import { mapNativeTool } from "./native-tool-map.js"
+import { handleAcpPermissionRequest, resolveEffectiveMode } from "./permission.js"
+import type { AcpConnectionSettings, AcpMode } from "./options.js"
+import {
+  elicitationToQuestions,
+  parseQuestionToolAnswers,
+  type BridgedQuestions,
+  type OpenCodeQuestion,
+} from "./question-bridge.js"
+import type { AcpStatusService } from "./status.js"
+
+export type { SessionRequestKind } from "@opencode/plugin/effect/session"
+
+export const HANDOVER_MS = 10_000
+export const IDLE_MS = 5 * 60_000
+
+const SETTLING_PROMPT_TIMEOUT_MS = 2_000
+const COOLDOWN_MS = 60_000
+const OPENCODE_QUESTION_TOOL = "question"
+
+export type QuotaBucket = "claude-gpt" | "gemini" | "other"
+type CooldownBucket = QuotaBucket | "global"
+
+export interface AcpRunRequest {
+  readonly sessionID?: string
+  readonly sourceID?: string
+  readonly kind: SessionRequestKind
+  readonly agent?: string
+  readonly modelId: string
+  readonly variant?: string
+  readonly effort?: string
+  readonly systemPromptAppend: string
+  readonly prompt: LanguageModelV3Prompt
+  readonly tools: readonly LanguageModelV3FunctionTool[]
+  readonly settings: AcpConnectionSettings
+  readonly abortSignal?: AbortSignal
+}
+
+export interface AcpSessionPublicState {
+  readonly sessionID: string
+  readonly mode: AcpMode
+  readonly effectiveMode: AcpMode
+  readonly starting: boolean
+  readonly acpSessionId: string | null
+  readonly connected: boolean
+  readonly busy: boolean
+  readonly modelCount: number
+  readonly relayedToolCount: number
+  readonly lastError: string | null
+  readonly cooldownUntil: number | null
+}
+
+export interface AcpSessionManager {
+  readonly directory: string
+  runStream(request: AcpRunRequest): Promise<ReadableStream<LanguageModelV3StreamPart>>
+  idle(sessionID: string): Effect.Effect<void>
+  retire(sessionID: string): Effect.Effect<void>
+  remove(sessionID: string): Effect.Effect<void>
+  getState(sessionID: string): AcpSessionPublicState
+  setMode(sessionID: string, mode: AcpMode): Promise<AcpSessionPublicState>
+  resetSession(sessionID: string): Promise<AcpSessionPublicState>
+  hasSession(sessionID: string): boolean
+}
+
+export interface SessionAttachInput {
+  readonly ctx: Plugin.Context
+  readonly status: AcpStatusService
+  readonly getModels: () => readonly AcpDiscoveredModel[]
+  readonly directory: string
+  readonly createProc?: (opts: AcpProcessOptions) => AcpProcess
+  readonly handoverMs?: number
+  readonly idleMs?: number
+  readonly settlingPromptTimeoutMs?: number
+}
+
+// ---------------------------------------------------------------------------
+// Helpers copied/adapted from proven legacy logic
+// ---------------------------------------------------------------------------
+
+export function quotaBucketForModel(modelID: string): QuotaBucket {
+  const id = (modelID ?? "").toLowerCase()
+  if (id.includes("claude") || id.includes("gpt")) return "claude-gpt"
+  if (id.includes("gemini") || id.includes("orchestrator")) return "gemini"
+  return "other"
+}
+
+function isGlobalBreakerError(message: string): boolean {
+  return /\(code 403\)|PERMISSION_DENIED/i.test(message)
+}
+
+function isQuotaOrApiError(err: unknown): boolean {
+  if (isStructuredQuotaError(err)) return true
+  const msg = err instanceof Error ? err.message : String(err)
+  return API_ERROR_ABORT_PATTERN.test(msg)
+}
+
+const DEFAULT_SESSION_TITLE_RE =
+  /^(New session|Child session) - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
+
+function isDefaultSessionTitle(title: unknown): boolean {
+  return title === undefined || (typeof title === "string" && DEFAULT_SESSION_TITLE_RE.test(title))
+}
+
+function mayFallBackToNewSession(err: unknown): boolean {
+  if (isStructuredQuotaError(err)) return false
+  const e = err as { acpCode?: unknown; message?: unknown } | null | undefined
+  if (e?.acpCode === -32002 || e?.acpCode === -32601) return true
+  return e?.acpCode === -32603 && typeof e.message === "string" && /failed to read session/i.test(e.message)
+}
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text).digest("hex")
+}
+
+function stringifyCompact(value: unknown, maxLen = 2000): string {
+  try {
+    const raw = typeof value === "string" ? value : JSON.stringify(value) ?? String(value)
+    return raw.length > maxLen ? `${raw.slice(0, maxLen)}...` : raw
+  } catch {
+    return String(value)
+  }
+}
+
+function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {
+  text: string
+  isError: boolean
+} {
+  switch (output?.type) {
+    case "text":
+      return { text: output.value, isError: false }
+    case "json":
+      return { text: JSON.stringify(output.value), isError: false }
+    case "error-text":
+      return { text: output.value, isError: true }
+    case "error-json":
+      return { text: JSON.stringify(output.value), isError: true }
+    case "execution-denied":
+      return {
+        text: output.reason ? `Tool execution denied: ${output.reason}` : "Tool execution denied",
+        isError: true,
+      }
+    case "content": {
+      const text = output.value
+        .map((c) => {
+          if (c.type === "text") return c.text
+          if (c.type === "file-data" || c.type === "image-data") {
+            const fname = "filename" in c ? c.filename : undefined
+            return `[Attachment ${c.mediaType}${fname ? `: ${fname}` : ""}]`
+          }
+          if (c.type === "file-url" || c.type === "image-url") {
+            return `[Attachment URL: ${c.url}]`
+          }
+          return "[Attachment]"
+        })
+        .join("\n")
+      return { text, isError: false }
+    }
+    default:
+      return { text: stringifyCompact(output), isError: false }
+  }
+}
+
+export function extractToolResultsFromPrompt(
+  prompt: LanguageModelV3Prompt,
+  expectedCallIds: ReadonlySet<string>,
+): Map<string, { text: string; isError: boolean }> {
+  const results = new Map<string, { text: string; isError: boolean }>()
+  for (let i = prompt.length - 1; i >= 0; i--) {
+    const msg = prompt[i]
+    if (!msg || (msg.role !== "tool" && msg.role !== "assistant")) continue
+    for (const part of msg.content) {
+      if (part.type !== "tool-result") continue
+      if (!expectedCallIds.has(part.toolCallId) || results.has(part.toolCallId)) continue
+      const formatted = formatToolResultOutput(part.output)
+      const meta = (part as any).providerMetadata ?? (part as any).providerOptions
+      const flagged = Boolean(meta?.[ACP_PROVIDER_ID]?.toolError)
+      results.set(part.toolCallId, {
+        text: formatted.text,
+        isError: formatted.isError || flagged,
+      })
+    }
+    if (results.size >= expectedCallIds.size) break
+  }
+  return results
+}
+
+function buildUsage(
+  raw?: AcpPromptResult["usage"],
+  activeContextUsed?: number,
+): LanguageModelV3Usage {
+  const r = raw as (NonNullable<AcpPromptResult["usage"]> & Record<string, unknown>) | undefined
+  const asNum = (v: unknown): number | undefined =>
+    typeof v === "number" && Number.isFinite(v) ? v : undefined
+  const rawInput = asNum(r?.inputTokens) ?? asNum(r?.input_tokens)
+  const rawOutput = asNum(r?.outputTokens) ?? asNum(r?.output_tokens)
+  const rawTotal = asNum(r?.totalTokens) ?? asNum(r?.total_tokens)
+  const rawCacheRead = asNum(r?.cachedReadTokens) ?? asNum(r?.cached_read_tokens)
+  const rawCacheWrite = asNum(r?.cachedWriteTokens) ?? asNum(r?.cached_write_tokens)
+  const reasoning = asNum(r?.thoughtTokens) ?? asNum(r?.thought_tokens)
+  const derivedInputFromTotal =
+    rawTotal !== undefined && rawOutput !== undefined
+      ? Math.max(0, rawTotal - rawOutput)
+      : undefined
+  const fallbackContext =
+    typeof activeContextUsed === "number" && Number.isFinite(activeContextUsed) && activeContextUsed > 0
+      ? activeContextUsed
+      : undefined
+  const inputTotal = rawInput ?? derivedInputFromTotal ?? fallbackContext
+  const cacheRead =
+    rawCacheRead !== undefined && inputTotal !== undefined
+      ? Math.min(rawCacheRead, inputTotal)
+      : rawCacheRead
+  const cacheWrite =
+    rawCacheWrite !== undefined && inputTotal !== undefined
+      ? Math.min(rawCacheWrite, Math.max(0, inputTotal - (cacheRead ?? 0)))
+      : rawCacheWrite
+  const noCache =
+    inputTotal !== undefined
+      ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
+      : undefined
+  const outputTotal = rawOutput
+  const text =
+    outputTotal !== undefined ? Math.max(0, outputTotal - (reasoning ?? 0)) : undefined
+  return {
+    inputTokens: { total: inputTotal, noCache, cacheRead, cacheWrite },
+    outputTokens: { total: outputTotal, text, reasoning },
+  }
+}
+
+function extractToolContentText(update: AcpSessionUpdate): unknown {
+  if (update.rawOutput !== undefined) return update.rawOutput
+  if (Array.isArray(update.content)) {
+    const texts: string[] = []
+    for (const block of update.content as any[]) {
+      if (block?.type === "text" && typeof block.text === "string") texts.push(block.text)
+      else if (block?.content?.type === "text" && typeof block.content.text === "string") {
+        texts.push(block.content.text)
+      } else {
+        texts.push(JSON.stringify(block))
+      }
+    }
+    if (texts.length > 0) return texts.join("\n")
+  }
+  return { status: update.status ?? "completed", title: update.title }
+}
+
+function trailingUserStart(prompt: LanguageModelV3Prompt): number {
+  return groups(prompt).findLast((g) => g.role === "user")?.start ?? 0
+}
+
+// ---------------------------------------------------------------------------
+// Internal state types
+// ---------------------------------------------------------------------------
+
+interface PendingMcpCall {
+  readonly toolCallId: string
+  readonly mcpName: string
+  readonly openCodeToolName: string
+  readonly args: unknown
+  emittedToOpenCode: boolean
+  resolved: boolean
+  readonly resolve: (res: McpCallToolResult) => void
+  abortCleanup?: () => void
+  readonly userQuestion?: boolean
+  readonly nativeToolCallId?: string
+  readonly bypassNativeTools?: boolean
+}
+
+interface ActiveTurn {
+  controller?: ReadableStreamDefaultController<LanguageModelV3StreamPart>
+  controllerCleanup?: () => void
+  readonly bufferedParts: LanguageModelV3StreamPart[]
+  openTextId?: string
+  openReasoningId?: string
+  partSeq: number
+  readonly activeNativeTools: Map<string, string>
+  readonly nativeToolText: Map<string, string>
+  readonly relayedUpdateIds: Set<string>
+  readonly pendingMcpCalls: Map<string, PendingMcpCall>
+  readonly dispatchedCallIds: Set<string>
+  flushTimer?: ReturnType<typeof setTimeout>
+  promptSettled: boolean
+  promptResult?: AcpPromptResult
+  promptError?: Error
+  abortedOnApiError?: boolean
+  interrupted?: boolean
+  done: boolean
+  proc?: AcpProcess
+  acpSessionId?: string
+  modelId: string
+  agent?: string
+  systemHash: string
+  toolsHash: string
+  lastContextUsed?: number
+  lastStepText: string
+  lastStepHadNativeTools: boolean
+  hadToolActivity: boolean
+  prompt: LanguageModelV3Prompt
+  openCodeToolNames: ReadonlySet<string>
+  relayCatalog: RelayCatalog
+  isSideCall: boolean
+  entry?: Entry
+  beforeClose?: () => Promise<void>
+  onDone?: () => void
+}
+
+interface RelayRoute {
+  readonly getCatalog: () => RelayCatalog
+  readonly getTurn: () => ActiveTurn | undefined
+}
+
+interface Entry {
+  readonly sessionID: string
+  readonly lock: Semaphore.Semaphore
+  configuredMode: AcpMode
+  modeOverridden: boolean
+  lastAgent?: string
+  lastBaseModelId?: string
+  lastModelId?: string
+  lastModeApplied?: AcpMode
+  systemHash: string
+  toolsHash: string
+  process?: { proc: AcpProcess; acpSessionId: string }
+  settlingPrompt?: Promise<void>
+  settlingProc?: AcpProcess
+  idleTimer?: ReturnType<typeof setTimeout>
+  activeTurn?: ActiveTurn
+  record?: SessionRecord
+  recordWrite?: Promise<void>
+  relayCatalog: RelayCatalog
+  openCodeToolNames: ReadonlySet<string>
+  lastContextUsed?: number
+  lastError: string | null
+  lastTitleSent?: string
+  titleUpdating?: boolean
+  starting: boolean
+  needsFreshAfterToolAbort: boolean
+  relayUrl?: string
+  owner: SessionManagerImpl
+}
+
+interface RegistryState {
+  readonly liveEntries: Map<string, Entry>
+  readonly handoverEntries: Map<string, Entry>
+  readonly relayRoutes: Map<string, RelayRoute>
+  readonly relayServers: Set<McpRelayServer>
+  readonly managers: Set<SessionManagerImpl>
+  readonly cooldownsByBucket: Map<CooldownBucket, { until: number; reason: string }>
+  readonly intentionallyDisposed: WeakSet<AcpProcess>
+  handoverTimer?: ReturnType<typeof setTimeout>
+  activeScopes: number
+  handoverMs: number
+  disposeEntry(entry: Entry, opts?: { closeStreamsOnly?: boolean }): Promise<void>
+  detachManager(manager: SessionManagerImpl): Promise<void>
+  closeAll(): Promise<void>
+}
+
+// ---------------------------------------------------------------------------
+// Session manager implementation
+// ---------------------------------------------------------------------------
+
+class SessionManagerImpl implements AcpSessionManager {
+  readonly directory: string
+  private relayServer?: McpRelayServer
+  private relayStart?: Promise<McpRelayServer>
+  private idleMs: number
+  private readonly handoverMs: number
+  private readonly settlingTimeoutMs: number
+  private readonly store: ReturnType<typeof createSessionRecordStore>
+  private readonly createProcFn: (opts: AcpProcessOptions) => AcpProcess
+  detached = false
+
+  constructor(
+    private readonly registry: RegistryState,
+    private readonly input: SessionAttachInput,
+  ) {
+    this.directory = input.directory
+    this.idleMs = input.idleMs ?? IDLE_MS
+    this.handoverMs = input.handoverMs ?? HANDOVER_MS
+    this.settlingTimeoutMs = input.settlingPromptTimeoutMs ?? SETTLING_PROMPT_TIMEOUT_MS
+    this.store = createSessionRecordStore(input.ctx.storage)
+    this.createProcFn = input.createProc ?? ((opts) => new AcpProcess(opts))
+  }
+
+  private get ctx(): Plugin.Context {
+    return this.input.ctx
+  }
+
+  private get relay(): Promise<McpRelayServer> {
+    if (this.relayServer && !this.registry.relayServers.has(this.relayServer)) {
+      this.relayServer = undefined
+      this.relayStart = undefined
+    }
+    if (!this.relayStart) {
+      this.relayStart = (async () => {
+        if (!this.relayServer) {
+          const server = new McpRelayServer({
+            getTools: (urlKey) => this.registry.relayRoutes.get(urlKey)?.getCatalog().descriptors ?? [],
+            callTool: (urlKey, toolName, args, signal) =>
+              this.handleIncomingMcpCall(urlKey, toolName, args, signal),
+          })
+          this.relayServer = server
+          this.registry.relayServers.add(server)
+        }
+        await this.relayServer.start()
+        return this.relayServer
+      })().catch((err) => {
+        this.relayStart = undefined
+        throw err
+      })
+    }
+    return this.relayStart
+  }
+
+  // ---- Public AcpSessionManager API -----------------------------------------
+
+  async runStream(request: AcpRunRequest): Promise<ReadableStream<LanguageModelV3StreamPart>> {
+    request.abortSignal?.throwIfAborted()
+
+    // Side calls (compaction / generate / title) run on a dedicated temporary process fork.
+    if (request.kind !== "primary") {
+      return this.runSideCall(request)
+    }
+
+    const sessionID = request.sessionID ?? "__default__"
+    const entry = this.getOrCreateEntry(sessionID, request.settings.mode)
+
+    // Continuation steps (tool results for parked relay calls) bypass decideSync and the setup lock.
+    const existingTurn = entry.activeTurn
+    if (existingTurn && !existingTurn.done && existingTurn.dispatchedCallIds.size > 0) {
+      const matched = extractToolResultsFromPrompt(request.prompt, existingTurn.dispatchedCallIds)
+      if (matched.size > 0) {
+        return this.createBoundStream(entry, existingTurn, request.abortSignal, (controller) => {
+          this.onContinuationBound(entry, existingTurn, request, matched, controller)
+        })
+      }
+      // Mismatched prompt (user sent new message while tools outstanding): supersede stale turn.
+      await this.interruptTurn(entry, existingTurn, "Superseded by new prompt", true)
+    } else if (existingTurn && !existingTurn.done) {
+      await this.interruptTurn(entry, existingTurn, "Superseded by new prompt", true)
+    }
+
+    this.assertModelNotCoolingDown(request.modelId)
+
+    // Serialize setup/prompt-dispatch state transitions only (never hold lock during streaming).
+    return Effect.runPromise(
+      entry.lock.withPermit(
+        Effect.tryPromise({
+          try: () => this.setupPrimaryTurn(entry, request),
+          catch: (err) => err,
+        }),
+      ),
+    )
+  }
+
+  idle(sessionID: string): Effect.Effect<void> {
+    return Effect.promise(() =>
+      this.doIdle(sessionID).catch(() => {}),
+    )
+  }
+
+  retire(sessionID: string): Effect.Effect<void> {
+    return Effect.promise(() =>
+      this.doRetire(sessionID).catch(() => {}),
+    )
+  }
+
+  remove(sessionID: string): Effect.Effect<void> {
+    return Effect.promise(() =>
+      this.doRemove(sessionID).catch(() => {}),
+    )
+  }
+
+  hasSession(sessionID: string): boolean {
+    return this.registry.liveEntries.has(sessionID)
+  }
+
+  getState(sessionID: string): AcpSessionPublicState {
+    const e = this.registry.liveEntries.get(sessionID)
+    const mode = e?.configuredMode ?? ("auto" as AcpMode)
+    const live = e?.process
+    const connected = Boolean(live && !live.proc.isClosed && live.acpSessionId)
+    const cd = this.cooldownForModel(e?.lastBaseModelId ?? "")
+    return {
+      sessionID,
+      mode,
+      effectiveMode: resolveEffectiveMode(mode, e?.lastAgent),
+      starting: Boolean(e?.starting),
+      acpSessionId: live?.acpSessionId ?? null,
+      connected,
+      busy: Boolean(e?.activeTurn && !e.activeTurn.done),
+      modelCount: this.input.getModels().length,
+      relayedToolCount: e?.relayCatalog.descriptors.length ?? 0,
+      lastError: e?.lastError ?? null,
+      cooldownUntil: cd?.until ?? null,
+    }
+  }
+
+  async setMode(sessionID: string, mode: AcpMode): Promise<AcpSessionPublicState> {
+    const e = this.getOrCreateEntry(sessionID)
+    e.configuredMode = mode
+    e.modeOverridden = true
+    const effective = resolveEffectiveMode(mode, e.lastAgent)
+    if (e.process && !e.process.proc.isClosed && e.process.acpSessionId) {
+      try {
+        await e.process.proc.setMode(e.process.acpSessionId, effective)
+        e.lastModeApplied = effective
+      } catch (err) {
+        e.lastError = err instanceof Error ? err.message : String(err)
+      }
+    }
+    return this.getState(sessionID)
+  }
+
+  async resetSession(sessionID: string): Promise<AcpSessionPublicState> {
+    const e = this.registry.liveEntries.get(sessionID)
+    if (e) {
+      await Effect.runPromise(
+        e.lock.withPermit(
+          Effect.promise(async () => {
+            this.clearIdleTimer(e)
+            if (e.activeTurn && !e.activeTurn.done) {
+              await this.interruptTurn(e, e.activeTurn, "Session reset by user", false)
+            }
+            await e.recordWrite?.catch(() => {})
+            if (e.process) {
+              const { proc, acpSessionId } = e.process
+              this.registry.intentionallyDisposed.add(proc)
+              e.process = undefined
+              if (acpSessionId) await proc.closeSession(acpSessionId).catch(() => {})
+              await proc.dispose().catch(() => {})
+            }
+            e.lastModelId = undefined
+            e.lastModeApplied = undefined
+            e.systemHash = ""
+            e.toolsHash = ""
+            e.settlingPrompt = undefined
+            e.settlingProc = undefined
+            e.lastError = null
+            e.lastContextUsed = undefined
+            e.lastTitleSent = undefined
+            e.needsFreshAfterToolAbort = false
+            e.record = undefined
+            await this.store.remove(sessionID).catch(() => {})
+          }),
+        ),
+      )
+      return this.getState(sessionID)
+    }
+    await this.store.remove(sessionID).catch(() => {})
+    return this.getState(sessionID)
+  }
+
+  // ---- Entry lifecycle -----------------------------------------------------
+
+  private getOrCreateEntry(sessionID: string, mode: AcpMode = "auto"): Entry {
+    let e = this.registry.liveEntries.get(sessionID)
+    if (!e) {
+      const configured = mode
+      e = {
+        sessionID,
+        lock: Effect.runSync(Semaphore.make(1)),
+        configuredMode: configured,
+        modeOverridden: false,
+        systemHash: "",
+        toolsHash: "",
+        relayCatalog: { descriptors: [], safeToOriginal: new Map(), hash: "" },
+        openCodeToolNames: new Set(),
+        lastError: null,
+        starting: false,
+        needsFreshAfterToolAbort: false,
+        owner: this,
+      }
+      this.registry.liveEntries.set(sessionID, e)
+    } else {
+      e.owner = this
+      if (!e.modeOverridden) e.configuredMode = mode
+    }
+    return e
+  }
+
+  private clearIdleTimer(e: Entry): void {
+    if (e.idleTimer) {
+      clearTimeout(e.idleTimer)
+      e.idleTimer = undefined
+    }
+  }
+
+  private scheduleIdle(e: Entry): void {
+    this.clearIdleTimer(e)
+    if (e.owner !== this) return
+    const timer = setTimeout(() => {
+      e.idleTimer = undefined
+      void this.doRetire(e.sessionID).catch(() => {})
+    }, this.idleMs)
+    timer.unref?.()
+    e.idleTimer = timer
+  }
+
+  private async doIdle(sessionID: string): Promise<void> {
+    const e = this.registry.liveEntries.get(sessionID)
+    if (!e) return
+    if (e.activeTurn && !e.activeTurn.done) {
+      await this.interruptTurn(e, e.activeTurn, "Session idle", true)
+      return
+    }
+    if (e.process && !e.process.proc.isClosed && e.process.acpSessionId) {
+      try {
+        e.process.proc.notifyCancel(e.process.acpSessionId)
+      } catch {}
+    }
+    this.scheduleIdle(e)
+  }
+
+  private async doRetire(sessionID: string): Promise<void> {
+    const e = this.registry.liveEntries.get(sessionID)
+    if (!e) return
+    await Effect.runPromise(
+      e.lock.withPermit(
+        Effect.promise(async () => {
+          this.clearIdleTimer(e)
+          if (e.activeTurn && !e.activeTurn.done) {
+            await this.interruptTurn(e, e.activeTurn, "Session retired", true)
+          }
+          await e.recordWrite?.catch(() => {})
+          if (e.process) {
+            const { proc } = e.process
+            this.registry.intentionallyDisposed.add(proc)
+            e.process = undefined
+            // Keep SessionRecord in storage and in entry.record for session/resume.
+            await proc.dispose().catch(() => {})
+          }
+          e.lastModelId = undefined
+          e.lastModeApplied = undefined
+          e.settlingPrompt = undefined
+          e.settlingProc = undefined
+        }),
+      ),
+    )
+  }
+
+  private async doRemove(sessionID: string): Promise<void> {
+    const e = this.registry.liveEntries.get(sessionID)
+    if (e) {
+      this.clearIdleTimer(e)
+      if (e.activeTurn && !e.activeTurn.done) {
+        await this.interruptTurn(e, e.activeTurn, "Session deleted", false)
+      }
+      await e.recordWrite?.catch(() => {})
+      if (e.process) {
+        const { proc, acpSessionId } = e.process
+        this.registry.intentionallyDisposed.add(proc)
+        e.process = undefined
+        if (acpSessionId) await proc.closeSession(acpSessionId).catch(() => {})
+        await proc.dispose().catch(() => {})
+      }
+      this.registry.liveEntries.delete(sessionID)
+      this.registry.relayRoutes.delete(sessionID)
+    }
+    this.registry.handoverEntries.delete(sessionID)
+    await this.store.remove(sessionID).catch(() => {})
+  }
+
+  // ---- Cooldown breaker ----------------------------------------------------
+
+  private tripBreaker(reason: string, bucket: CooldownBucket): void {
+    this.registry.cooldownsByBucket.set(bucket, {
+      until: Date.now() + COOLDOWN_MS,
+      reason: reason.trim().slice(0, 180),
+    })
+  }
+
+  private cooldownForModel(modelID: string): { until: number; reason: string } | undefined {
+    const now = Date.now()
+    const g = this.registry.cooldownsByBucket.get("global")
+    if (g && g.until > now) return g
+    const b = this.registry.cooldownsByBucket.get(quotaBucketForModel(modelID))
+    if (b && b.until > now) return b
+    return undefined
+  }
+
+  private assertModelNotCoolingDown(modelID: string): void {
+    const active = this.cooldownForModel(modelID)
+    if (!active) return
+    const secs = Math.ceil((active.until - Date.now()) / 1000)
+    throw new Error(
+      `Antigravity ACP cooldown active (${secs}s remaining) after upstream API error (${active.reason})`,
+    )
+  }
+
+  // ---- Primary turn setup & execution --------------------------------------
+
+  private async setupPrimaryTurn(
+    entry: Entry,
+    request: AcpRunRequest,
+  ): Promise<ReadableStream<LanguageModelV3StreamPart>> {
+    entry.owner = this
+    this.clearIdleTimer(entry)
+    entry.starting = true
+    let forceFreshSession = false
+    try {
+      await entry.recordWrite?.catch(() => {})
+
+      // Settling barrier for a previously cancelled prompt.
+      const settling = entry.settlingPrompt
+      if (settling) {
+        let settleTimer: ReturnType<typeof setTimeout> | undefined
+        const hung = await Promise.race([
+          settling.then(() => false, () => false),
+          new Promise<true>((resolve) => {
+            settleTimer = setTimeout(() => resolve(true), this.settlingTimeoutMs)
+            settleTimer.unref?.()
+          }),
+        ])
+        if (settleTimer) clearTimeout(settleTimer)
+        if (hung) {
+          const wedgedProc = entry.settlingProc ?? entry.process?.proc
+          if (wedgedProc) {
+            this.registry.intentionallyDisposed.add(wedgedProc)
+            if (entry.activeTurn && !entry.activeTurn.done && entry.activeTurn.proc === wedgedProc) {
+              await this.interruptTurn(entry, entry.activeTurn, "Wedged prompt superseded", false)
+            }
+            if (entry.process?.proc === wedgedProc) entry.process = undefined
+            await wedgedProc.dispose().catch(() => {})
+          }
+          if (entry.settlingPrompt === settling) {
+            entry.settlingPrompt = undefined
+            entry.settlingProc = undefined
+          }
+          entry.lastModelId = undefined
+          entry.lastModeApplied = undefined
+          forceFreshSession = true
+        }
+      }
+
+      // Re-check breaker after settling barrier (previous prompt may have tripped quota).
+      this.assertModelNotCoolingDown(request.modelId)
+
+      if (!entry.modeOverridden) {
+        entry.configuredMode = request.settings.mode ?? entry.configuredMode
+      }
+      entry.lastAgent = request.agent
+
+      const relayCatalog = buildRelayCatalog(request.tools)
+      const openCodeToolNames = new Set(request.tools.map((t) => t.name))
+      let mcpServers: Array<{
+        type: "http"
+        name: string
+        url: string
+        headers: ReadonlyArray<{ name: string; value: string }>
+      }> = []
+      let relayUrl: string | undefined
+      if (relayCatalog.descriptors.length > 0) {
+        const server = await this.relay
+        relayUrl = server.urlForSession(entry.sessionID)
+        mcpServers = [
+          { type: "http", name: MCP_SERVER_NAME, url: relayUrl, headers: server.authHeaders() },
+        ]
+      }
+      entry.relayCatalog = relayCatalog
+      entry.openCodeToolNames = openCodeToolNames
+      this.registry.relayRoutes.set(entry.sessionID, {
+        getCatalog: () => entry.relayCatalog,
+        getTurn: () => entry.activeTurn,
+      })
+
+      const systemHash = sha256(request.systemPromptAppend)
+      const toolsHash = relayCatalog.hash
+      const storedRecord = entry.record ?? (await this.store.get(entry.sessionID))
+      if (!entry.record && storedRecord) entry.record = storedRecord
+
+      const ensured = await this.ensurePrimarySession(
+        entry,
+        request,
+        mcpServers,
+        systemHash,
+        toolsHash,
+        storedRecord,
+        forceFreshSession,
+      )
+      const { proc, acpSessionId, blocks } = ensured
+
+      const turn = this.newTurn({
+        modelId: request.modelId,
+        agent: request.agent,
+        systemHash,
+        toolsHash,
+        prompt: request.prompt,
+        openCodeToolNames,
+        relayCatalog,
+        proc,
+        acpSessionId,
+        isSideCall: false,
+      })
+      turn.entry = entry
+      entry.activeTurn = turn
+
+      const stream = this.createBoundStream(entry, turn, request.abortSignal, () => {
+        this.dispatchPrompt(turn, blocks, {
+          onCompletedRecord: (replyText, hadNative) => {
+            const reply = !hadNative && replyText.trim().length > 0 ? [{ type: "text" as const, text: replyText }] : []
+            const rec: SessionRecord = {
+              acpSessionId,
+              systemHash,
+              toolsHash,
+              history: buildCheckpoints(turn.prompt, reply),
+              interrupted: false,
+            }
+            entry.record = rec
+            entry.recordWrite = this.store.set(entry.sessionID, rec).catch(() => {})
+          },
+        })
+      })
+      return stream
+    } finally {
+      entry.starting = false
+    }
+  }
+
+  private newTurn(init: {
+    modelId: string
+    agent?: string
+    systemHash: string
+    toolsHash: string
+    prompt: LanguageModelV3Prompt
+    openCodeToolNames: ReadonlySet<string>
+    relayCatalog: RelayCatalog
+    proc?: AcpProcess
+    acpSessionId?: string
+    isSideCall: boolean
+  }): ActiveTurn {
+    return {
+      bufferedParts: [],
+      partSeq: 0,
+      activeNativeTools: new Map(),
+      nativeToolText: new Map(),
+      relayedUpdateIds: new Set(),
+      pendingMcpCalls: new Map(),
+      dispatchedCallIds: new Set(),
+      promptSettled: false,
+      done: false,
+      lastStepText: "",
+      lastStepHadNativeTools: false,
+      hadToolActivity: false,
+      ...init,
+    }
+  }
+
+  private async ensurePrimarySession(
+    entry: Entry,
+    request: AcpRunRequest,
+    mcpServers: Array<{
+      type: "http"
+      name: string
+      url: string
+      headers: ReadonlyArray<{ name: string; value: string }>
+    }>,
+    systemHash: string,
+    toolsHash: string,
+    record: SessionRecord | undefined,
+    forceFreshSession: boolean,
+  ): Promise<{ proc: AcpProcess; acpSessionId: string; blocks: AcpContentBlock[] }> {
+    const cwd = this.directory
+    const effectiveMode = resolveEffectiveMode(entry.configuredMode, request.agent)
+    const foundModel = this.input.getModels().find((m) => m.id === request.modelId)
+    const variantForTarget =
+      request.effort && foundModel?.variants.some((v) => v.id === request.effort)
+        ? request.effort
+        : (request.variant ?? request.effort)
+    const target = resolveAcpModelTarget(this.input.getModels(), request.modelId, variantForTarget)
+
+    const applyModelAndMode = async (proc: AcpProcess, sid: string, freshSessionId: boolean) => {
+      if (freshSessionId || entry.lastModelId !== target.acpModelId) {
+        try {
+          await proc.setModel(sid, target.acpModelId)
+        } catch {
+          await proc.setConfigOption(sid, "model", target.baseModelId).catch(() => {})
+          if (target.thoughtLevel) {
+            await proc.setConfigOption(sid, "thought_level", target.thoughtLevel).catch(() => {})
+          }
+        }
+        if (request.effort && target.thoughtLevel !== request.effort) {
+          await proc.setConfigOption(sid, "thought_level", request.effort).catch(() => {})
+        }
+        entry.lastModelId = target.acpModelId
+      }
+      entry.lastBaseModelId = request.modelId
+      if (entry.lastModeApplied !== effectiveMode) {
+        try {
+          await proc.setMode(sid, effectiveMode)
+          entry.lastModeApplied = effectiveMode
+        } catch {}
+      }
+    }
+
+    // Case 1: live open ACP session on this entry.
+    if (!forceFreshSession && entry.process && !entry.process.proc.isClosed && entry.process.acpSessionId) {
+      const proc = entry.process.proc
+      const sid = entry.process.acpSessionId
+      const hashesChanged = entry.systemHash !== systemHash || entry.toolsHash !== toolsHash
+      const forceFreshByAbort = entry.needsFreshAfterToolAbort
+      const decision = forceFreshByAbort
+        ? ({ kind: "changed", start: 0 } as const)
+        : decideSync(request.prompt, record)
+
+      if (decision.kind === "changed" || decision.kind === "fresh") {
+        const res = await proc.newSession({ cwd, mcpServers, systemPromptAppend: request.systemPromptAppend })
+        const newSid = String(res?.sessionId ?? "")
+        if (!newSid) throw new Error("session/new returned no sessionId")
+        entry.process = { proc, acpSessionId: newSid }
+        entry.systemHash = systemHash
+        entry.toolsHash = toolsHash
+        entry.lastModelId = undefined
+        entry.lastModeApplied = undefined
+        entry.needsFreshAfterToolAbort = false
+        entry.relayUrl = mcpServers[0]?.url
+        await applyModelAndMode(proc, newSid, true)
+        return {
+          proc,
+          acpSessionId: newSid,
+          blocks: buildPromptBlocksFromSlice(request.prompt, 0),
+        }
+      }
+
+      entry.needsFreshAfterToolAbort = false
+      let blocks = buildPromptBlocksFromSlice(request.prompt, decision.start)
+      if (hashesChanged || entry.relayUrl !== mcpServers[0]?.url) {
+        try {
+          await proc.resumeSession({
+            sessionId: sid,
+            cwd,
+            mcpServers,
+            systemPromptAppend: request.systemPromptAppend,
+          })
+          entry.systemHash = systemHash
+          entry.toolsHash = toolsHash
+          entry.relayUrl = mcpServers[0]?.url
+        } catch (err) {
+          if (!mayFallBackToNewSession(err)) throw err
+          const res = await proc.newSession({ cwd, mcpServers, systemPromptAppend: request.systemPromptAppend })
+          const newSid = String(res?.sessionId ?? sid)
+          entry.process = { proc, acpSessionId: newSid }
+          entry.systemHash = systemHash
+          entry.toolsHash = toolsHash
+          entry.lastModelId = undefined
+          entry.lastModeApplied = undefined
+          entry.relayUrl = mcpServers[0]?.url
+          await applyModelAndMode(proc, newSid, true)
+          return { proc, acpSessionId: newSid, blocks: buildPromptBlocksFromSlice(request.prompt, 0) }
+        }
+      }
+      await applyModelAndMode(proc, sid, false)
+      return { proc, acpSessionId: entry.process!.acpSessionId, blocks }
+    }
+
+    // Case 2: no live session handle (fresh entry, retired, or evicted after handover).
+    const proc = await this.spawnReadyProc(entry, request.settings)
+    try {
+      // OpenCode session fork (primary with sourceID) when child has no record of its own yet.
+      if (request.sourceID && (!record || record.history.length === 0)) {
+        const parentEntry = this.registry.liveEntries.get(request.sourceID)
+        const parentAcpId =
+          parentEntry?.process?.acpSessionId ?? (await this.store.get(request.sourceID))?.acpSessionId
+        if (parentAcpId) {
+          try {
+            const res = await proc.forkSession({
+              sessionId: parentAcpId,
+              cwd,
+              mcpServers,
+              systemPromptAppend: request.systemPromptAppend,
+            })
+            const forkSid = String(res?.sessionId ?? "")
+            if (forkSid) {
+              entry.process = { proc, acpSessionId: forkSid }
+              entry.systemHash = systemHash
+              entry.toolsHash = toolsHash
+              entry.lastModelId = undefined
+              entry.lastModeApplied = undefined
+              entry.relayUrl = mcpServers[0]?.url
+              await applyModelAndMode(proc, forkSid, true)
+              return {
+                proc,
+                acpSessionId: forkSid,
+                blocks: buildPromptBlocksFromSlice(request.prompt, trailingUserStart(request.prompt)),
+              }
+            }
+          } catch (err) {
+            if (isQuotaOrApiError(err)) throw err
+          }
+          // Fallback: newSession + catch-up.
+          const res = await proc.newSession({ cwd, mcpServers, systemPromptAppend: request.systemPromptAppend })
+          const newSid = String(res.sessionId)
+          entry.process = { proc, acpSessionId: newSid }
+          entry.systemHash = systemHash
+          entry.toolsHash = toolsHash
+          entry.lastModelId = undefined
+          entry.lastModeApplied = undefined
+          entry.relayUrl = mcpServers[0]?.url
+          await applyModelAndMode(proc, newSid, true)
+          return {
+            proc,
+            acpSessionId: newSid,
+            blocks: buildPromptBlocksFromSlice(request.prompt, 0),
+          }
+        }
+      }
+
+      const decision = record ? decideSync(request.prompt, record) : ({ kind: "fresh", start: 0 } as const)
+      if (!forceFreshSession && record?.acpSessionId && decision.kind !== "fresh") {
+        const storedId = record.acpSessionId
+        try {
+          const res = await proc.resumeSession({
+            sessionId: storedId,
+            cwd,
+            mcpServers,
+            systemPromptAppend: request.systemPromptAppend,
+          })
+          const sid = res && typeof res.sessionId === "string" && res.sessionId ? res.sessionId : storedId
+          entry.process = { proc, acpSessionId: sid }
+          entry.systemHash = systemHash
+          entry.toolsHash = toolsHash
+          entry.lastModelId = undefined
+          entry.lastModeApplied = undefined
+          entry.relayUrl = mcpServers[0]?.url
+          await applyModelAndMode(proc, sid, true)
+          const start = decision.kind === "changed" ? 0 : decision.start
+          return { proc, acpSessionId: sid, blocks: buildPromptBlocksFromSlice(request.prompt, start) }
+        } catch (err) {
+          if (!mayFallBackToNewSession(err)) throw err
+        }
+      }
+
+      const res = await proc.newSession({ cwd, mcpServers, systemPromptAppend: request.systemPromptAppend })
+      const sid = String(res?.sessionId ?? "")
+      if (!sid) throw new Error("session/new returned no sessionId")
+      entry.process = { proc, acpSessionId: sid }
+      entry.systemHash = systemHash
+      entry.toolsHash = toolsHash
+      entry.lastModelId = undefined
+      entry.lastModeApplied = undefined
+      entry.relayUrl = mcpServers[0]?.url
+      entry.needsFreshAfterToolAbort = false
+      await applyModelAndMode(proc, sid, true)
+      return { proc, acpSessionId: sid, blocks: buildPromptBlocksFromSlice(request.prompt, 0) }
+    } catch (err) {
+      this.registry.intentionallyDisposed.add(proc)
+      await proc.dispose().catch(() => {})
+      throw err
+    }
+  }
+
+  private async spawnReadyProc(
+    entry: Entry,
+    settings: AcpConnectionSettings,
+  ): Promise<AcpProcess> {
+    if (entry.process && !entry.process.proc.isClosed) {
+      return entry.process.proc
+    }
+    const holder: { proc?: AcpProcess } = {}
+    const proc = this.createProcFn({
+      cwd: this.directory,
+      binaryPath: settings.binaryPath,
+      includeDefaultCustomizations: settings.includeDefaultCustomizations,
+      geminiDir: settings.geminiDir,
+      appDataDir: settings.appDataDir,
+      dangerouslySkipPermissions: false,
+      onUpdate: (sid, update) => entry.owner.handleAcpUpdate(entry, sid, update),
+      onPermissionRequest: (params) =>
+        handleAcpPermissionRequest({
+          ctx: entry.owner.ctx,
+          sessionID: entry.sessionID,
+          agent: entry.activeTurn?.agent ?? entry.lastAgent,
+          configuredMode: entry.configuredMode,
+          params,
+        }),
+      onElicitation: (params) => entry.owner.handleElicitation(entry, params),
+      onExit: (code, signal, tail) => {
+        if (holder.proc) entry.owner.handleProcExit(entry, holder.proc, code, signal, tail)
+      },
+    })
+    holder.proc = proc
+    try {
+      await proc.initialize()
+      try {
+        await proc.authenticate(settings.authMethod ? { methodId: settings.authMethod } : undefined)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err
+      }
+      return proc
+    } catch (err) {
+      this.registry.intentionallyDisposed.add(proc)
+      await proc.dispose().catch(() => {})
+      throw err
+    }
+  }
+
+  // ---- Side calls (compaction / generate / title) --------------------------
+
+  private async runSideCall(request: AcpRunRequest): Promise<ReadableStream<LanguageModelV3StreamPart>> {
+    this.assertModelNotCoolingDown(request.modelId)
+    const sourceID = request.sourceID ?? request.sessionID
+    const parentEntry = sourceID ? this.registry.liveEntries.get(sourceID) : undefined
+    const parentAcpId =
+      parentEntry?.process?.acpSessionId ?? (sourceID ? (await this.store.get(sourceID))?.acpSessionId : undefined)
+
+    const relayCatalog = buildRelayCatalog(request.tools)
+    const openCodeToolNames = new Set(request.tools.map((t) => t.name))
+    const routeKey = `side:${++sideCallSeq}:${Math.random().toString(36).slice(2, 8)}`
+
+    const holder: { turn?: ActiveTurn } = {}
+    const tempProc = this.createProcFn({
+      cwd: this.directory,
+      binaryPath: request.settings.binaryPath,
+      includeDefaultCustomizations: request.settings.includeDefaultCustomizations,
+      geminiDir: request.settings.geminiDir,
+      appDataDir: request.settings.appDataDir,
+      dangerouslySkipPermissions: false,
+      onUpdate: (_sid, update) => {
+        if (holder.turn) this.handleTurnUpdate(holder.turn, update)
+      },
+      onPermissionRequest: (params) =>
+        handleAcpPermissionRequest({
+          ctx: this.ctx,
+          sessionID: sourceID ?? "__default__",
+          agent: holder.turn?.agent ?? request.agent,
+          configuredMode: request.settings.mode,
+          params,
+        }),
+      onElicitation: (params) =>
+        holder.turn ? this.handleElicitationForTurn(holder.turn, params) : Promise.resolve({ action: "decline" }),
+    })
+
+    try {
+      await tempProc.initialize()
+      try {
+        await tempProc.authenticate(
+          request.settings.authMethod ? { methodId: request.settings.authMethod } : undefined,
+        )
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err
+      }
+
+      let mcpServers: Array<{
+        type: "http"
+        name: string
+        url: string
+        headers: ReadonlyArray<{ name: string; value: string }>
+      }> = []
+      if (relayCatalog.descriptors.length > 0) {
+        const server = await this.relay
+        mcpServers = [
+          {
+            type: "http",
+            name: MCP_SERVER_NAME,
+            url: server.urlForSession(routeKey),
+            headers: server.authHeaders(),
+          },
+        ]
+      }
+
+      const systemHash = sha256(request.systemPromptAppend)
+      const toolsHash = relayCatalog.hash
+      let sid = ""
+      let blocks: AcpContentBlock[] = []
+
+      if (parentAcpId) {
+        try {
+          const res = await tempProc.forkSession({
+            sessionId: parentAcpId,
+            cwd: this.directory,
+            mcpServers,
+            systemPromptAppend: request.systemPromptAppend,
+          })
+          sid = String(res?.sessionId ?? "")
+          if (sid) blocks = buildPromptBlocksFromSlice(request.prompt, trailingUserStart(request.prompt))
+        } catch (err) {
+          if (isQuotaOrApiError(err)) throw err
+        }
+      }
+
+      if (!sid) {
+        const res = await tempProc.newSession({
+          cwd: this.directory,
+          mcpServers,
+          systemPromptAppend: request.systemPromptAppend,
+        })
+        sid = String(res?.sessionId ?? "")
+        blocks = buildPromptBlocksFromSlice(request.prompt, 0)
+      }
+
+      const turn = this.newTurn({
+        modelId: request.modelId,
+        agent: request.agent,
+        systemHash,
+        toolsHash,
+        prompt: request.prompt,
+        openCodeToolNames,
+        relayCatalog,
+        proc: tempProc,
+        acpSessionId: sid,
+        isSideCall: true,
+      })
+      holder.turn = turn
+
+      let cleaned = false
+      turn.beforeClose = async () => {
+        if (cleaned) return
+        cleaned = true
+        this.registry.relayRoutes.delete(routeKey)
+        await tempProc.closeSession(sid).catch(() => {})
+        void tempProc.dispose().catch(() => {})
+      }
+
+      this.registry.relayRoutes.set(routeKey, {
+        getCatalog: () => turn.relayCatalog,
+        getTurn: () => (turn.done ? undefined : turn),
+      })
+
+      return this.createStandaloneStream(turn, request.abortSignal, () => {
+        this.dispatchPrompt(turn, blocks, { onCompletedRecord: () => {} })
+      })
+    } catch (err) {
+      this.registry.relayRoutes.delete(routeKey)
+      void tempProc.dispose().catch(() => {})
+      throw err
+    }
+  }
+
+  // ---- Streaming binding & prompt dispatch ---------------------------------
+
+  private createBoundStream(
+    entry: Entry,
+    turn: ActiveTurn,
+    abortSignal: AbortSignal | undefined,
+    onStart: (controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>) => void,
+  ): ReadableStream<LanguageModelV3StreamPart> {
+    return this.buildStream(
+      turn,
+      abortSignal,
+      (stepController, cleanup) => {
+        turn.controller = stepController
+        turn.controllerCleanup = cleanup
+      },
+      onStart,
+    )
+  }
+
+  private createStandaloneStream(
+    turn: ActiveTurn,
+    abortSignal: AbortSignal | undefined,
+    onStart: () => void,
+  ): ReadableStream<LanguageModelV3StreamPart> {
+    return this.buildStream(
+      turn,
+      abortSignal,
+      (stepController, cleanup) => {
+        turn.controller = stepController
+        turn.controllerCleanup = cleanup
+      },
+      () => onStart(),
+    )
+  }
+
+  private buildStream(
+    turn: ActiveTurn,
+    abortSignal: AbortSignal | undefined,
+    attach: (
+      controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>,
+      cleanup: () => void,
+    ) => void,
+    onStart: (controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>) => void,
+  ): ReadableStream<LanguageModelV3StreamPart> {
+    let stepController: ReadableStreamDefaultController<LanguageModelV3StreamPart> | undefined
+    let cleanupFn: (() => void) | undefined
+    return new ReadableStream<LanguageModelV3StreamPart>({
+      start: (controller) => {
+        stepController = controller
+        const onAbort = () => {
+          if (turn.done || turn.controller !== stepController) return
+          if (turn.entry) {
+            void this.interruptTurn(turn.entry, turn, "Aborted", true)
+          } else {
+            void this.interruptStandaloneTurn(turn, "Aborted")
+          }
+        }
+        if (abortSignal) {
+          if (abortSignal.aborted) {
+            controller.enqueue({ type: "stream-start", warnings: [] })
+            attach(controller, () => {})
+            onAbort()
+            return
+          }
+          abortSignal.addEventListener("abort", onAbort, { once: true })
+          cleanupFn = () => abortSignal.removeEventListener("abort", onAbort)
+        }
+        attach(controller, () => {
+          cleanupFn?.()
+          cleanupFn = undefined
+        })
+        controller.enqueue({ type: "stream-start", warnings: [] })
+        if (!turn.done) onStart(controller)
+      },
+      cancel: () => {
+        if (turn.done || turn.controller !== stepController) return
+        if (turn.entry) {
+          void this.interruptTurn(turn.entry, turn, "Stream cancelled", true)
+        } else {
+          void this.interruptStandaloneTurn(turn, "Stream cancelled")
+        }
+      },
+    })
+  }
+
+  private onContinuationBound(
+    entry: Entry,
+    turn: ActiveTurn,
+    request: AcpRunRequest,
+    matchedResults: Map<string, { text: string; isError: boolean }>,
+    controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>,
+  ): void {
+    try {
+      while (turn.bufferedParts.length > 0) {
+        controller.enqueue(turn.bufferedParts.shift()!)
+      }
+    } catch {}
+
+    turn.prompt = request.prompt
+    turn.openCodeToolNames = new Set(request.tools.map((t) => t.name))
+
+    for (const callId of [...turn.dispatchedCallIds]) {
+      turn.dispatchedCallIds.delete(callId)
+      const pending = turn.pendingMcpCalls.get(callId)
+      if (!pending) continue
+      turn.pendingMcpCalls.delete(callId)
+      if (!pending.resolved) {
+        pending.resolved = true
+        try {
+          pending.abortCleanup?.()
+        } catch {}
+        pending.abortCleanup = undefined
+        const res = matchedResults.get(callId) ?? {
+          text: "Tool result missing for " + callId,
+          isError: true,
+        }
+        pending.resolve({
+          content: [{ type: "text", text: res.text }],
+          isError: res.isError,
+        })
+      }
+    }
+
+    if (turn.promptSettled) {
+      if (turn.promptError) {
+        void this.finishTurnError(turn, turn.promptError, entry)
+      } else {
+        void this.finalizeTurnStop(turn, entry)
+      }
+    } else if (!turn.flushTimer && turn.pendingMcpCalls.size > 0) {
+      this.scheduleFlushToolCalls(turn)
+    }
+  }
+
+  private dispatchPrompt(
+    turn: ActiveTurn,
+    blocks: AcpContentBlock[],
+    hooks: { onCompletedRecord: (replyText: string, hadNative: boolean) => void },
+  ): void {
+    const { proc, acpSessionId } = turn
+    if (!proc || !acpSessionId || turn.done) return
+
+    if (turn.entry) {
+      turn.entry.lastContextUsed = undefined
+      turn.lastContextUsed = undefined
+    }
+
+    let pending: Promise<AcpPromptResult>
+    try {
+      pending = proc.prompt(acpSessionId, blocks)
+    } catch (err) {
+      this.onPromptError(turn, err, hooks)
+      return
+    }
+
+    // Track settling on the owning entry so a follow-up prompt never races a cancelled prompt.
+    const entry = turn.entry
+    const tracked: Promise<void> = pending.then(
+      () => {
+        if (entry && entry.settlingPrompt === tracked) {
+          entry.settlingPrompt = undefined
+          entry.settlingProc = undefined
+        }
+      },
+      () => {
+        if (entry && entry.settlingPrompt === tracked) {
+          entry.settlingPrompt = undefined
+          entry.settlingProc = undefined
+        }
+      },
+    )
+    if (entry) {
+      entry.settlingPrompt = tracked
+      entry.settlingProc = proc
+    }
+
+    pending.then(
+      (res) => {
+        this.onPromptSuccess(turn, res, hooks)
+      },
+      (err) => {
+        this.onPromptError(turn, err, hooks)
+      },
+    )
+  }
+
+  private onPromptSuccess(
+    turn: ActiveTurn,
+    res: AcpPromptResult,
+    hooks: { onCompletedRecord: (replyText: string, hadNative: boolean) => void },
+  ): void {
+    turn.promptSettled = true
+    turn.promptResult = res
+    if (turn.done || turn.interrupted || turn.abortedOnApiError) return
+
+    const entry = turn.entry
+    if (entry) entry.lastError = null
+
+    if (turn.flushTimer) {
+      clearTimeout(turn.flushTimer)
+      turn.flushTimer = undefined
+    }
+
+    if (res.stopReason === "cancelled") {
+      if (entry) {
+        void this.interruptTurn(entry, turn, "Cancelled", true)
+      } else {
+        void this.interruptStandaloneTurn(turn, "Cancelled")
+      }
+      return
+    }
+
+    // Resolve un-emitted non-question pending MCP calls that agy never waited on.
+    for (const [id, call] of turn.pendingMcpCalls) {
+      if (call.emittedToOpenCode || call.userQuestion) continue
+      turn.pendingMcpCalls.delete(id)
+      try {
+        call.abortCleanup?.()
+      } catch {}
+      call.abortCleanup = undefined
+      if (!call.resolved) {
+        call.resolved = true
+        call.resolve({
+          content: [{ type: "text", text: "Turn ended before OpenCode tool dispatch." }],
+          isError: true,
+        })
+      }
+    }
+
+    hooks.onCompletedRecord(turn.lastStepText, turn.lastStepHadNativeTools)
+
+    if (turn.dispatchedCallIds.size === 0 && turn.controller) {
+      void this.finalizeTurnStop(turn, entry)
+    }
+  }
+
+  private onPromptError(
+    turn: ActiveTurn,
+    err: unknown,
+    _hooks: { onCompletedRecord: (replyText: string, hadNative: boolean) => void },
+  ): void {
+    if (turn.done || turn.interrupted) return
+    const error = err instanceof Error ? err : new Error(String(err))
+    turn.promptSettled = true
+
+    // Ignore late rejections caused by our own dispose after abort/interrupt.
+    if (turn.abortedOnApiError) return
+
+    if (isQuotaOrApiError(error)) {
+      turn.abortedOnApiError = true
+      if (isGlobalBreakerError(error.message)) {
+        this.tripBreaker(error.message, "global")
+        const proc = turn.proc
+        if (turn.entry && turn.entry.process?.proc === proc) {
+          this.registry.intentionallyDisposed.add(proc!)
+          turn.entry.process = undefined
+          turn.entry.lastModelId = undefined
+          turn.entry.lastModeApplied = undefined
+        }
+        if (proc && !proc.isClosed) void proc.dispose().catch(() => {})
+      } else {
+        const bucket = quotaBucketForModel(turn.modelId)
+        this.tripBreaker(error.message, bucket)
+        if (turn.proc && turn.acpSessionId && !turn.proc.isClosed) {
+          try {
+            turn.proc.notifyCancel(turn.acpSessionId)
+          } catch {}
+        }
+      }
+      if (turn.entry) turn.entry.lastError = error.message
+      void this.finishTurnError(turn, error, turn.entry)
+      return
+    }
+
+    if (turn.entry) turn.entry.lastError = error.message
+    void this.finishTurnError(turn, error, turn.entry)
+  }
+
+  // ---- ACP update & tool routing -------------------------------------------
+
+  private handleAcpUpdate(entry: Entry, sessionId: string, update: AcpSessionUpdate): void {
+    const kind = update.sessionUpdate
+    if (kind === "session_info_update") {
+      if (
+        typeof update.title === "string" &&
+        update.title.trim() &&
+        entry.sessionID !== "__default__"
+      ) {
+        const title = update.title.trim()
+        if (entry.lastTitleSent !== title && !entry.titleUpdating) {
+          entry.titleUpdating = true
+          Effect.runFork(
+            Effect.suspend(() =>
+              typeof this.ctx.session?.get === "function"
+                ? this.ctx.session.get({ sessionID: entry.sessionID as any })
+                : Effect.succeed(undefined),
+            ).pipe(
+              Effect.flatMap((info) => {
+                const currentTitle = (info as { title?: unknown } | undefined)?.title
+                if (info !== undefined && !isDefaultSessionTitle(currentTitle)) return Effect.void
+                return Effect.suspend(() =>
+                  this.ctx.session.update({ sessionID: entry.sessionID as any, title }) ?? Effect.void,
+                ).pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      entry.lastTitleSent = title
+                    }),
+                  ),
+                )
+              }),
+              Effect.catchCause(() => Effect.void),
+              Effect.ensuring(
+                Effect.sync(() => {
+                  entry.titleUpdating = false
+                }),
+              ),
+            ),
+          )
+        }
+      }
+      return
+    }
+
+    if (kind === "usage_update") {
+      if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
+        entry.lastContextUsed = update.used
+        if (entry.activeTurn) entry.activeTurn.lastContextUsed = update.used
+      }
+      return
+    }
+
+    const turn = entry.activeTurn
+    if (!turn || turn.done || turn.abortedOnApiError) return
+    if (
+      sessionId &&
+      entry.process?.acpSessionId &&
+      sessionId !== entry.process.acpSessionId &&
+      sessionId !== turn.acpSessionId
+    ) {
+      return
+    }
+    this.handleTurnUpdate(turn, update)
+  }
+
+  private handleTurnUpdate(turn: ActiveTurn, update: AcpSessionUpdate): void {
+    const kind = update.sessionUpdate
+    if (turn.done || turn.abortedOnApiError) return
+
+    if (kind === "usage_update") {
+      if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
+        turn.lastContextUsed = update.used
+      }
+      return
+    }
+
+    if (kind === "agent_thought_chunk") {
+      const text = (update.content as { text?: unknown } | undefined)?.text
+      if (typeof text !== "string" || text.length === 0) return
+      if (turn.openTextId) {
+        const tid = turn.openTextId
+        turn.openTextId = undefined
+        this.emitPart(turn, {
+          type: "text-end",
+          id: tid,
+          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+        })
+      }
+      if (!turn.openReasoningId) {
+        turn.openReasoningId = `r_${++turn.partSeq}`
+        this.emitPart(turn, {
+          type: "reasoning-start",
+          id: turn.openReasoningId,
+          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+        })
+      }
+      this.emitPart(turn, { type: "reasoning-delta", id: turn.openReasoningId, delta: text })
+      return
+    }
+
+    if (kind === "agent_message_chunk") {
+      const text = (update.content as { text?: unknown } | undefined)?.text
+      if (typeof text !== "string" || text.length === 0) return
+
+      if (API_ERROR_ABORT_PATTERN.test(text)) {
+        this.onPromptError(turn, new Error(text.trim()), { onCompletedRecord: () => {} })
+        return
+      }
+
+      if (turn.openReasoningId) {
+        const rid = turn.openReasoningId
+        turn.openReasoningId = undefined
+        this.emitPart(turn, {
+          type: "reasoning-end",
+          id: rid,
+          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+        })
+      }
+      if (!turn.openTextId) {
+        turn.openTextId = `t_${++turn.partSeq}`
+        this.emitPart(turn, {
+          type: "text-start",
+          id: turn.openTextId,
+          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+        })
+      }
+      turn.lastStepText += text
+      this.emitPart(turn, { type: "text-delta", id: turn.openTextId, delta: text })
+      return
+    }
+
+    if (kind === "tool_call" || kind === "tool_call_update") {
+      const callId = String(update.toolCallId ?? "")
+      if (!callId || turn.relayedUpdateIds.has(callId)) return
+
+      const status = String(update.status ?? "")
+      let displayName = turn.activeNativeTools.get(callId)
+      if (displayName === undefined) {
+        const name = String(update.name ?? update.kind ?? "tool")
+        if (name.startsWith("mcp_oc_") || name.startsWith("mcp__oc__")) {
+          turn.relayedUpdateIds.add(callId)
+          return
+        }
+        if (kind !== "tool_call") return
+
+        this.closeOpenBlocks(turn)
+        const rawInput = update.rawInput ?? update.args ?? {}
+        const { toolName, input } = mapNativeTool(name, update.kind, rawInput)
+        displayName = toolName
+        turn.activeNativeTools.set(callId, displayName)
+        turn.hadToolActivity = true
+        turn.lastStepHadNativeTools = true
+        logNativeTool(name, update.kind, rawInput, displayName)
+        const jsonInput = JSON.stringify(
+          toolName === "bash" && typeof update.title === "string" && update.title.trim()
+            ? { ...(input as Record<string, unknown>), description: update.title }
+            : input,
+        )
+        turn.nativeToolText.set(callId, `${name}\n${update.title ?? ""}\n${JSON.stringify(rawInput)}`)
+        this.emitPart(turn, {
+          type: "tool-input-start",
+          id: callId,
+          toolName: displayName,
+          providerExecuted: true,
+          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+        })
+        this.emitPart(turn, { type: "tool-input-delta", id: callId, delta: jsonInput })
+        this.emitPart(turn, { type: "tool-input-end", id: callId })
+        this.emitPart(turn, {
+          type: "tool-call",
+          toolCallId: callId,
+          toolName: displayName,
+          input: jsonInput,
+          providerExecuted: true,
+          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+        })
+      }
+
+      if (status === "completed" || status === "failed" || status === "error" || status === "cancelled") {
+        turn.activeNativeTools.delete(callId)
+        const isError = status !== "completed"
+        const resultPayload = extractToolContentText(update)
+        this.emitPart(turn, {
+          type: "tool-result",
+          toolCallId: callId,
+          toolName: displayName,
+          result: (resultPayload ?? { status }) as any,
+          isError,
+          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+        })
+
+        if (turn.pendingMcpCalls.size > 0) {
+          this.tryFlushToolCalls(turn)
+        }
+      }
+    }
+  }
+
+  private handleProcExit(entry: Entry, proc: AcpProcess, code: number | null, signal: NodeJS.Signals | null, tail: string): void {
+    if (this.registry.intentionallyDisposed.has(proc)) return
+    if (entry.process && entry.process.proc !== proc) return
+
+    if (entry.process?.proc === proc) {
+      entry.process = undefined
+      entry.lastModelId = undefined
+      entry.lastModeApplied = undefined
+      entry.settlingPrompt = undefined
+      entry.settlingProc = undefined
+    }
+    const msg = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`
+    entry.lastError = msg
+    const turn = entry.activeTurn
+    if (turn && !turn.done && turn.proc === proc) {
+      void this.finishTurnError(turn, new Error(msg), entry)
+    }
+  }
+
+  // ---- Permission & elicitation --------------------------------------------
+
+  private async handleElicitation(
+    entry: Entry,
+    params: AcpElicitationRequestParams,
+  ): Promise<AcpElicitationResponse> {
+    const turn = entry.activeTurn
+    if (!turn || turn.done) return { action: "decline" }
+    return this.handleElicitationForTurn(turn, params)
+  }
+
+  private async handleElicitationForTurn(
+    turn: ActiveTurn,
+    params: AcpElicitationRequestParams,
+  ): Promise<AcpElicitationResponse> {
+    let bridged: BridgedQuestions | undefined
+    try {
+      bridged = elicitationToQuestions(params)
+    } catch {
+      return { action: "cancel" }
+    }
+    if (!bridged) return { action: "decline" }
+
+    const answers = await this.askOpenCodeQuestions(turn, bridged.questions, params.toolCallId)
+    if (!answers) return { action: "cancel" }
+    const content = bridged.respond(answers)
+    if (!content) return { action: "cancel" }
+    return { action: "accept", content }
+  }
+
+  private async askOpenCodeQuestions(
+    turn: ActiveTurn,
+    questions: readonly OpenCodeQuestion[],
+    toolCallIdHint?: string,
+  ): Promise<Array<string[] | undefined> | undefined> {
+    if (!turn.openCodeToolNames.has(OPENCODE_QUESTION_TOOL) || turn.done) return undefined
+
+    const nativeToolCallId = this.findNativeQuestionCall(turn, questions, toolCallIdHint)
+    const toolCallId = `oc_question_${++turn.partSeq}_${Math.random().toString(36).slice(2, 8)}`
+    const result = await new Promise<McpCallToolResult>((resolve) => {
+      turn.pendingMcpCalls.set(toolCallId, {
+        toolCallId,
+        mcpName: OPENCODE_QUESTION_TOOL,
+        openCodeToolName: OPENCODE_QUESTION_TOOL,
+        args: { questions },
+        emittedToOpenCode: false,
+        resolved: false,
+        resolve,
+        userQuestion: true,
+        nativeToolCallId,
+        bypassNativeTools: nativeToolCallId === undefined,
+      })
+      this.scheduleFlushToolCalls(turn)
+    })
+    if (result.isError) return undefined
+    const parsed = parseQuestionToolAnswers(
+      result.content.map((c) => c.text).join("\n"),
+      questions,
+    )
+    return parsed
+  }
+
+  private findNativeQuestionCall(
+    turn: ActiveTurn,
+    questions: readonly OpenCodeQuestion[],
+    hint?: string,
+  ): string | undefined {
+    if (hint && turn.activeNativeTools.has(hint)) return hint
+    const open = [...turn.activeNativeTools.keys()]
+    const firstQuestion = questions[0]?.question
+    if (firstQuestion) {
+      const byText = open.find((id) => turn.nativeToolText.get(id)?.includes(firstQuestion))
+      if (byText) return byText
+    }
+    return open.find((id) => /ask_question/i.test(turn.nativeToolText.get(id) ?? ""))
+  }
+
+  private async handleIncomingMcpCall(
+    urlKey: string,
+    mcpToolName: string,
+    args: unknown,
+    signal: AbortSignal,
+  ): Promise<McpCallToolResult> {
+    const route = this.registry.relayRoutes.get(urlKey)
+    const turn = route?.getTurn()
+    if (!route || !turn || turn.done || turn.promptSettled || turn.interrupted) {
+      return {
+        content: [{ type: "text", text: "No active Antigravity turn to execute OpenCode tool." }],
+        isError: true,
+      }
+    }
+
+    const catalog = route.getCatalog()
+    const stripped = mcpToolName.replace(/^mcp_oc_/, "").replace(/^mcp__oc__/, "")
+    const openCodeToolName =
+      catalog.safeToOriginal.get(mcpToolName) ??
+      catalog.safeToOriginal.get(stripped) ??
+      (stripped !== mcpToolName ? stripped : mcpToolName)
+    const toolCallId = `oc_relay_${++turn.partSeq}_${Math.random().toString(36).slice(2, 8)}`
+
+    return new Promise<McpCallToolResult>((resolve) => {
+      const pending: PendingMcpCall = {
+        toolCallId,
+        mcpName: mcpToolName,
+        openCodeToolName,
+        args,
+        emittedToOpenCode: false,
+        resolved: false,
+        resolve,
+      }
+      turn.pendingMcpCalls.set(toolCallId, pending)
+
+      const onAbort = () => {
+        if (!pending.resolved) {
+          pending.resolved = true
+          pending.abortCleanup = undefined
+          turn.pendingMcpCalls.delete(toolCallId)
+          resolve({
+            content: [{ type: "text", text: "MCP tool call aborted by ACP host." }],
+            isError: true,
+          })
+        }
+      }
+      signal.addEventListener("abort", onAbort, { once: true })
+      pending.abortCleanup = () => signal.removeEventListener("abort", onAbort)
+
+      this.scheduleFlushToolCalls(turn)
+    })
+  }
+
+  private scheduleFlushToolCalls(turn: ActiveTurn): void {
+    if (turn.flushTimer) clearTimeout(turn.flushTimer)
+    turn.flushTimer = setTimeout(() => {
+      turn.flushTimer = undefined
+      this.tryFlushToolCalls(turn)
+    }, 60)
+    turn.flushTimer.unref?.()
+  }
+
+  private tryFlushToolCalls(turn: ActiveTurn): void {
+    if (turn.done || !turn.controller) return
+    const unsent = [...turn.pendingMcpCalls.values()].filter(
+      (c) => !c.emittedToOpenCode && (!turn.promptSettled || c.userQuestion),
+    )
+    if (unsent.length === 0) return
+
+    const settleIds = new Set<string>()
+    for (const call of unsent) {
+      if (call.nativeToolCallId) settleIds.add(call.nativeToolCallId)
+    }
+    const bypass = unsent.some((c) => c.bypassNativeTools)
+    if (settleIds.size > 0) {
+      this.closeOpenBlocks(turn)
+      for (const id of settleIds) this.settleNativeToolForUserInput(turn, id)
+    }
+    if (turn.activeNativeTools.size > 0 && !bypass) return
+    if (settleIds.size === 0) this.closeOpenBlocks(turn)
+
+    for (const call of unsent) {
+      call.emittedToOpenCode = true
+      turn.dispatchedCallIds.add(call.toolCallId)
+      turn.hadToolActivity = true
+      const jsonInput = JSON.stringify(call.args ?? {})
+      this.emitPart(turn, {
+        type: "tool-input-start",
+        id: call.toolCallId,
+        toolName: call.openCodeToolName,
+        providerExecuted: false,
+      })
+      this.emitPart(turn, { type: "tool-input-delta", id: call.toolCallId, delta: jsonInput })
+      this.emitPart(turn, { type: "tool-input-end", id: call.toolCallId })
+      this.emitPart(turn, {
+        type: "tool-call",
+        toolCallId: call.toolCallId,
+        toolName: call.openCodeToolName,
+        input: jsonInput,
+        providerExecuted: false,
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      })
+    }
+
+    // Next assistant step begins after these relayed tool calls are answered.
+    turn.lastStepText = ""
+    turn.lastStepHadNativeTools = false
+
+    this.emitPart(turn, {
+      type: "finish",
+      finishReason: { unified: "tool-calls", raw: "tool_calls" } satisfies LanguageModelV3FinishReason,
+      usage: buildUsage(),
+      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+    })
+    const ctrl = this.detachController(turn)
+    try {
+      ctrl?.close()
+    } catch {}
+  }
+
+  private settleNativeToolForUserInput(turn: ActiveTurn, toolCallId: string): void {
+    const toolName = turn.activeNativeTools.get(toolCallId)
+    if (toolName === undefined) return
+    turn.activeNativeTools.delete(toolCallId)
+    turn.relayedUpdateIds.add(toolCallId)
+    this.emitPart(turn, {
+      type: "tool-result",
+      toolCallId,
+      toolName,
+      result: { status: "asked", message: "Asked the user with OpenCode's question tool." },
+      isError: false,
+      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+    })
+  }
+
+  private finishUnconfirmedNativeTools(turn: ActiveTurn): void {
+    for (const [toolCallId, toolName] of turn.activeNativeTools) {
+      this.emitPart(turn, {
+        type: "tool-result",
+        toolCallId,
+        toolName,
+        result: {
+          status: "unknown",
+          message: "ACP did not report a final status for this tool call.",
+        },
+        isError: true,
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      })
+    }
+    turn.activeNativeTools.clear()
+  }
+
+  // ---- Stream block / turn termination helpers -----------------------------
+
+  private emitPart(turn: ActiveTurn, part: LanguageModelV3StreamPart): void {
+    if (turn.controller) {
+      try {
+        turn.controller.enqueue(part)
+        return
+      } catch {}
+    }
+    turn.bufferedParts.push(part)
+  }
+
+  private closeOpenBlocks(turn: ActiveTurn): void {
+    if (turn.openReasoningId) {
+      const id = turn.openReasoningId
+      turn.openReasoningId = undefined
+      this.emitPart(turn, {
+        type: "reasoning-end",
+        id,
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      })
+    }
+    if (turn.openTextId) {
+      const id = turn.openTextId
+      turn.openTextId = undefined
+      this.emitPart(turn, {
+        type: "text-end",
+        id,
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      })
+    }
+  }
+
+  private detachController(turn: ActiveTurn): ReadableStreamDefaultController<LanguageModelV3StreamPart> | undefined {
+    const ctrl = turn.controller
+    turn.controller = undefined
+    const cleanup = turn.controllerCleanup
+    turn.controllerCleanup = undefined
+    cleanup?.()
+    return ctrl
+  }
+
+  private resolveAllPending(turn: ActiveTurn, message: string): void {
+    if (turn.flushTimer) {
+      clearTimeout(turn.flushTimer)
+      turn.flushTimer = undefined
+    }
+    for (const call of turn.pendingMcpCalls.values()) {
+      if (!call.resolved) {
+        call.resolved = true
+        try {
+          call.abortCleanup?.()
+        } catch {}
+        call.abortCleanup = undefined
+        try {
+          call.resolve({ content: [{ type: "text", text: message }], isError: true })
+        } catch {}
+      } else {
+        try {
+          call.abortCleanup?.()
+        } catch {}
+        call.abortCleanup = undefined
+      }
+    }
+    turn.pendingMcpCalls.clear()
+    turn.dispatchedCallIds.clear()
+  }
+
+  private async finalizeTurnStop(turn: ActiveTurn, entry?: Entry): Promise<void> {
+    if (turn.done) return
+    turn.done = true
+    this.resolveAllPending(turn, "Turn ended.")
+    this.closeOpenBlocks(turn)
+    this.finishUnconfirmedNativeTools(turn)
+
+    const stopReason = turn.promptResult?.stopReason
+    const unified: LanguageModelV3FinishReason["unified"] = stopReason === "max_tokens" ? "length" : "stop"
+    this.emitPart(turn, {
+      type: "finish",
+      finishReason: { unified, raw: stopReason ?? "end_turn" },
+      usage: buildUsage(turn.promptResult?.usage, turn.lastContextUsed),
+      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+    })
+
+    const ctrl = this.detachController(turn)
+    turn.bufferedParts.length = 0
+    if (entry && entry.activeTurn === turn) entry.activeTurn = undefined
+    if (turn.beforeClose) await turn.beforeClose().catch(() => {})
+    turn.onDone?.()
+    if (entry) this.scheduleIdle(entry)
+    try {
+      ctrl?.close()
+    } catch {}
+  }
+
+  private async finishTurnError(turn: ActiveTurn, error: Error, entry?: Entry): Promise<void> {
+    if (turn.done) return
+
+    // Parked between tool steps (controller detached after flush): let the incoming
+    // OpenCode tool-result continuation surface the error on its live stream.
+    if (!turn.controller && turn.dispatchedCallIds.size > 0) {
+      turn.promptSettled = true
+      turn.promptError = error
+      if (turn.flushTimer) {
+        clearTimeout(turn.flushTimer)
+        turn.flushTimer = undefined
+      }
+      for (const call of turn.pendingMcpCalls.values()) {
+        if (!call.resolved) {
+          call.resolved = true
+          try {
+            call.abortCleanup?.()
+          } catch {}
+          call.abortCleanup = undefined
+          try {
+            call.resolve({ content: [{ type: "text", text: error.message }], isError: true })
+          } catch {}
+        }
+      }
+      turn.pendingMcpCalls.clear()
+      if (entry) this.scheduleIdle(entry)
+      return
+    }
+
+    turn.done = true
+    this.resolveAllPending(turn, error.message)
+    this.closeOpenBlocks(turn)
+
+    if (turn.controller) {
+      this.emitPart(turn, { type: "error", error })
+    }
+    const ctrl = this.detachController(turn)
+    turn.bufferedParts.length = 0
+    if (entry && entry.activeTurn === turn) entry.activeTurn = undefined
+    if (turn.beforeClose) await turn.beforeClose().catch(() => {})
+    turn.onDone?.()
+    if (entry) this.scheduleIdle(entry)
+    try {
+      ctrl?.close()
+    } catch {}
+  }
+
+  private async interruptTurn(
+    entry: Entry,
+    turn: ActiveTurn,
+    reason: string,
+    persistRecord: boolean,
+  ): Promise<void> {
+    if (turn.done) return
+    const hadOpenTool =
+      turn.hadToolActivity || turn.activeNativeTools.size > 0 || turn.dispatchedCallIds.size > 0
+
+    if (turn.proc && turn.acpSessionId && !turn.proc.isClosed) {
+      try {
+        void turn.proc.cancel(turn.acpSessionId).catch(() => {})
+      } catch {}
+    } else if (entry.process && !entry.process.proc.isClosed) {
+      try {
+        entry.process.proc.notifyCancel(entry.process.acpSessionId)
+      } catch {}
+    }
+
+    turn.interrupted = true
+    turn.done = true
+    this.resolveAllPending(turn, reason)
+    turn.activeNativeTools.clear()
+    this.closeOpenBlocks(turn)
+
+    if (persistRecord && turn.acpSessionId) {
+      const rec: SessionRecord = {
+        acpSessionId: turn.acpSessionId,
+        systemHash: turn.systemHash,
+        toolsHash: turn.toolsHash,
+        history: buildCheckpoints(turn.prompt, []),
+        interrupted: true,
+      }
+      entry.record = rec
+      entry.needsFreshAfterToolAbort = hadOpenTool
+      entry.recordWrite = (entry.recordWrite ?? Promise.resolve())
+        .then(() => this.store.set(entry.sessionID, rec))
+        .catch(() => {})
+      void entry.recordWrite.catch(() => {})
+    }
+
+    if (turn.controller) {
+      this.emitPart(turn, {
+        type: "finish",
+        finishReason: { unified: "other", raw: "cancelled" },
+        usage: buildUsage(undefined, turn.lastContextUsed),
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      })
+    }
+    const ctrl = this.detachController(turn)
+    turn.bufferedParts.length = 0
+    if (entry.activeTurn === turn) entry.activeTurn = undefined
+    if (turn.beforeClose) await turn.beforeClose().catch(() => {})
+    turn.onDone?.()
+    if (entry.owner === this) this.scheduleIdle(entry)
+    try {
+      ctrl?.close()
+    } catch {}
+  }
+
+  private async interruptStandaloneTurn(turn: ActiveTurn, reason: string): Promise<void> {
+    if (turn.done) return
+    if (turn.proc && turn.acpSessionId && !turn.proc.isClosed) {
+      try {
+        void turn.proc.cancel(turn.acpSessionId).catch(() => {})
+      } catch {}
+    }
+    turn.interrupted = true
+    turn.done = true
+    this.resolveAllPending(turn, reason)
+    this.closeOpenBlocks(turn)
+    const ctrl = this.detachController(turn)
+    turn.bufferedParts.length = 0
+    if (turn.beforeClose) await turn.beforeClose().catch(() => {})
+    try {
+      ctrl?.close()
+    } catch {}
+  }
+
+  // Called via registry non-handover teardown to close open streams without error.
+  closeEntryStreamsCleanly(entry: Entry, reason: string): void {
+    const turn = entry.activeTurn
+    if (!turn || turn.done) return
+    turn.done = true
+    turn.interrupted = true
+    this.resolveAllPending(turn, reason)
+    turn.activeNativeTools.clear()
+    const ctrl = this.detachController(turn)
+    turn.bufferedParts.length = 0
+    if (entry.activeTurn === turn) entry.activeTurn = undefined
+    try {
+      ctrl?.close()
+    } catch {}
+  }
+
+  get idleMsValue(): number {
+    return this.idleMs
+  }
+
+  get handoverMsValue(): number {
+    return this.handoverMs
+  }
+}
+
+let sideCallSeq = 0
+
+// ---------------------------------------------------------------------------
+// Registry with module-instance reload handover
+// ---------------------------------------------------------------------------
+
+export function createSessionRegistry(): {
+  attach(input: SessionAttachInput): Effect.Effect<AcpSessionManager, never, Scope.Scope>
+  close(): Effect.Effect<void>
+} {
+  const liveEntries = new Map<string, Entry>()
+  const handoverEntries = new Map<string, Entry>()
+  const relayRoutes = new Map<string, RelayRoute>()
+  const relayServers = new Set<McpRelayServer>()
+  const managers = new Set<SessionManagerImpl>()
+  const cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>()
+  const intentionallyDisposed = new WeakSet<AcpProcess>()
+
+  const state: RegistryState & { handoverTimer?: ReturnType<typeof setTimeout> } = {
+    liveEntries,
+    handoverEntries,
+    relayRoutes,
+    relayServers,
+    managers,
+    cooldownsByBucket,
+    intentionallyDisposed,
+    activeScopes: 0,
+    handoverMs: HANDOVER_MS,
+    async disposeEntry(entry, opts) {
+      if (entry.idleTimer) {
+        clearTimeout(entry.idleTimer)
+        entry.idleTimer = undefined
+      }
+      if (opts?.closeStreamsOnly) {
+        entry.owner.closeEntryStreamsCleanly(entry, "Session closed")
+      } else if (entry.activeTurn && !entry.activeTurn.done) {
+        entry.owner.closeEntryStreamsCleanly(entry, "Session closed")
+      }
+      const proc = entry.process?.proc
+      entry.process = undefined
+      entry.lastModelId = undefined
+      entry.lastModeApplied = undefined
+      entry.settlingPrompt = undefined
+      entry.settlingProc = undefined
+      entry.activeTurn = undefined
+      if (proc) {
+        intentionallyDisposed.add(proc)
+        await proc.dispose().catch(() => {})
+      }
+    },
+    async detachManager(manager) {
+      if (manager.detached) return
+      manager.detached = true
+      managers.delete(manager)
+      state.activeScopes = Math.max(0, state.activeScopes - 1)
+
+      if (state.activeScopes === 0) {
+        // Move live entries into handover holding map and arm ONE handover timer.
+        for (const [id, entry] of liveEntries) {
+          if (entry.idleTimer) {
+            clearTimeout(entry.idleTimer)
+            entry.idleTimer = undefined
+          }
+          handoverEntries.set(id, entry)
+        }
+        liveEntries.clear()
+        if (state.handoverTimer) clearTimeout(state.handoverTimer)
+        const timer = setTimeout(() => {
+          if (state.handoverTimer === timer) state.handoverTimer = undefined
+          void (async () => {
+            const held = [...handoverEntries.values()]
+            handoverEntries.clear()
+            for (const entry of held) {
+              await state.disposeEntry(entry)
+            }
+            for (const server of relayServers) {
+              await server.stop().catch(() => {})
+            }
+            relayServers.clear()
+            relayRoutes.clear()
+          })().catch(() => {})
+        }, state.handoverMs)
+        timer.unref?.()
+        state.handoverTimer = timer
+      } else {
+        // Remaining attached managers take over ownership of surviving entries.
+        const nextOwner = [...managers][0]
+        if (nextOwner) {
+          for (const entry of liveEntries.values()) {
+            if (entry.owner === manager) entry.owner = nextOwner
+          }
+        }
+      }
+    },
+    async closeAll() {
+      if (state.handoverTimer) {
+        clearTimeout(state.handoverTimer)
+        state.handoverTimer = undefined
+      }
+      const all = new Set<Entry>([...liveEntries.values(), ...handoverEntries.values()])
+      liveEntries.clear()
+      handoverEntries.clear()
+      for (const entry of all) {
+        await state.disposeEntry(entry)
+      }
+      for (const server of relayServers) {
+        await server.stop().catch(() => {})
+      }
+      relayServers.clear()
+      relayRoutes.clear()
+      for (const m of managers) m.detached = true
+      managers.clear()
+      state.activeScopes = 0
+    },
+  }
+
+  return {
+    attach(input) {
+      return Effect.gen(function* () {
+        const manager = new SessionManagerImpl(state, input)
+        if (state.handoverTimer) {
+          clearTimeout(state.handoverTimer)
+          state.handoverTimer = undefined
+        }
+        for (const [id, entry] of handoverEntries) {
+          entry.owner = manager
+          liveEntries.set(id, entry)
+        }
+        handoverEntries.clear()
+
+        // Track settings mode fallback for getState on unstarted sessions.
+        state.managers.add(manager)
+        state.activeScopes++
+        state.handoverMs = input.handoverMs ?? HANDOVER_MS
+
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(() => state.detachManager(manager)).pipe(Effect.catch(() => Effect.void)),
+        )
+        return manager as AcpSessionManager
+      })
+    },
+    close() {
+      return Effect.promise(() => state.closeAll())
+    },
+  }
+}

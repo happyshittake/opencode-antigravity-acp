@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
-import { mapNativeTool } from "../src/native-tool-map.js"
+import { mapNativeTool } from "../src/acp/native-tool-map.js"
 
 let previousNativeTools: string | undefined
 
