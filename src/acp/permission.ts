@@ -6,6 +6,7 @@ import type {
   AcpPermissionRequestParams,
 } from "./client.js"
 import type { AcpMode } from "./options.js"
+import { MCP_SERVER_NAME } from "../tools/names.js"
 
 export function resolveEffectiveMode(configuredMode: AcpMode, agent?: string): AcpMode {
   return agent === "plan" ? "plan" : configuredMode
@@ -34,14 +35,36 @@ function denyOutcome(opts: ReadonlyArray<AcpPermissionOption>): AcpPermissionOut
   return optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" }
 }
 
+export function relayToolLookupCandidates(
+  toolCall: AcpPermissionRequestParams["toolCall"],
+): string[] | undefined {
+  const name = toolCall?.name
+  if (typeof name !== "string") return undefined
+  let raw: unknown = toolCall?.rawInput
+  if (typeof raw === "string") {
+    try {
+      raw = JSON.parse(raw)
+    } catch {
+      raw = undefined
+    }
+  }
+  // agy 1.6+ wraps MCP calls to our relay server in its internal call_mcp_tool wrapper.
+  if (name === "call_mcp_tool") {
+    const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : undefined
+    if (rec?.ServerName !== MCP_SERVER_NAME || typeof rec.ToolName !== "string") return undefined
+    return [rec.ToolName]
+  }
+  if (name.startsWith("mcp_oc_") || name.startsWith("mcp__oc__")) {
+    return [name, name.replace(/^mcp_oc_/, "").replace(/^mcp__oc__/, "")]
+  }
+  return undefined
+}
+
 function isRelayTool(
   params: AcpPermissionRequestParams,
   isRegisteredRelayTool?: (toolCall: AcpPermissionRequestParams["toolCall"]) => boolean,
 ): boolean {
-  const name = params.toolCall?.name
-  if (typeof name !== "string" || !(name.startsWith("mcp_oc_") || name.startsWith("mcp__oc__"))) {
-    return false
-  }
+  if (!relayToolLookupCandidates(params.toolCall)) return false
   return isRegisteredRelayTool ? isRegisteredRelayTool(params.toolCall) : true
 }
 

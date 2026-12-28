@@ -33,7 +33,7 @@ import {
 } from "./client.js"
 import { logNativeTool } from "./debug-tools-log.js"
 import { mapNativeTool } from "./native-tool-map.js"
-import { handleAcpPermissionRequest, resolveEffectiveMode } from "./permission.js"
+import { handleAcpPermissionRequest, relayToolLookupCandidates, resolveEffectiveMode } from "./permission.js"
 import type { AcpConnectionSettings, AcpMode } from "./options.js"
 import {
   elicitationToQuestions,
@@ -1307,11 +1307,10 @@ class SessionManagerImpl implements AcpSessionManager {
           configuredMode: entry.configuredMode,
           params,
           isRegisteredRelayTool: (toolCall) => {
-            const name = toolCall?.name
-            if (typeof name !== "string") return false
-            const shortName = name.replace(/^mcp_oc_/, "").replace(/^mcp__oc__/, "")
+            const candidates = relayToolLookupCandidates(toolCall)
+            if (!candidates) return false
             const catalog = entry.activeTurn?.relayCatalog ?? entry.relayCatalog
-            return catalog.safeToOriginal.has(name) || catalog.safeToOriginal.has(shortName)
+            return candidates.some((c) => catalog.safeToOriginal.has(c))
           },
         }),
       onElicitation: (params) => entry.owner.handleElicitation(entry, params),
@@ -1374,11 +1373,10 @@ class SessionManagerImpl implements AcpSessionManager {
           configuredMode: request.settings.mode,
           params,
           isRegisteredRelayTool: (toolCall) => {
-            const name = toolCall?.name
-            if (typeof name !== "string") return false
-            const shortName = name.replace(/^mcp_oc_/, "").replace(/^mcp__oc__/, "")
+            const candidates = relayToolLookupCandidates(toolCall)
+            if (!candidates) return false
             const catalog = holder.turn?.relayCatalog ?? relayCatalog
-            return catalog.safeToOriginal.has(name) || catalog.safeToOriginal.has(shortName)
+            return candidates.some((c) => catalog.safeToOriginal.has(c))
           },
         }),
       onElicitation: (params) =>
@@ -1933,6 +1931,15 @@ class SessionManagerImpl implements AcpSessionManager {
       let displayName = turn.activeNativeTools.get(callId)
       if (displayName === undefined) {
         const name = String(update.name ?? update.kind ?? "tool")
+        const raw = update.rawInput ?? update.args
+        const rawRec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : undefined
+        // agy wraps calls to our relay MCP server ("oc") in its internal call_mcp_tool
+        // wrapper. Emitting it as a native tool would add it to activeNativeTools, which
+        // blocks tryFlushToolCalls from releasing the HTTP MCP call that answers it.
+        if (name === "call_mcp_tool" && rawRec?.ServerName === MCP_SERVER_NAME) {
+          turn.relayedUpdateIds.add(callId)
+          return
+        }
         if (name.startsWith("mcp_oc_") || name.startsWith("mcp__oc__")) {
           turn.relayedUpdateIds.add(callId)
           return

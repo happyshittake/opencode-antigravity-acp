@@ -2845,4 +2845,131 @@ describe("final review cross-task regressions", () => {
       expect(reply.result?.content?.[0]?.text).toContain("not an advertised OpenCode tool")
     }
   })
+
+  test("agy call_mcp_tool wrapper for server oc flushes relayed tool without blocking on wrapper native slot", async () => {
+    const harness = makeHarness()
+    const fake = makeFakeCtx()
+    const registry = createSessionRegistry()
+    const { manager, scope } = await attachInScope(registry, harness, fake)
+    cleanups.push(() => closeScope(scope), () => Effect.runPromise(registry.close()))
+
+    let mcpUrl = ""
+    let mcpAuth = ""
+    let httpCallPromise: Promise<any> | undefined
+
+    harness.onPrompt = (proc, sid, blocks) => {
+      if (!blocks.some((b) => b.type === "text" && b.text.includes("call via wrapper"))) return
+      const mcp = proc.newSessionCalls.at(-1)?.mcpServers?.[0]
+      mcpUrl = mcp.url
+      mcpAuth = mcp.headers.find((h: { name: string; value: string }) => h.name === "Authorization")!.value
+      // Exact agy 1.6.4 sequence captured from live probe: emit native wrapper first, then HTTP tools/call.
+      proc.emit(sid, {
+        sessionUpdate: "tool_call",
+        toolCallId: "wrap_call_1",
+        name: "call_mcp_tool",
+        kind: "execute",
+        status: "in_progress",
+        title: "MCP Tool my_plugin_tool",
+        rawInput: { Arguments: { value: 7 }, ServerName: "oc", ToolName: "my_plugin_tool" },
+      })
+      httpCallPromise = fetch(mcpUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: mcpAuth },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "my_plugin_tool", arguments: { value: 7 } },
+        }),
+      }).then((r) => r.json())
+    }
+
+    const req1 = makeRequest({
+      sessionID: "s-wrapper",
+      prompt: userPrompt("call via wrapper"),
+      tools: [executeTool, customPluginTool],
+    })
+    const s1 = await manager.runStream(req1)
+    const parts1 = await drainStream(s1)
+
+    const relayedCall = parts1.find((p) => p.type === "tool-call" && p.toolName === "my_plugin_tool") as any
+    expect(relayedCall).toBeDefined()
+    expect(relayedCall.providerExecuted).toBe(false)
+    expect(parts1.some((p: any) => p.toolName === "acp_call_mcp_tool")).toBe(false)
+
+    const proc = harness.procs[0]!
+    const sid = proc.promptCalls[0]!.sessionId
+    // Wrapper completion update must not emit a native card or interfere with continuation.
+    proc.emit(sid, {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "wrap_call_1",
+      name: "call_mcp_tool",
+      status: "completed",
+      rawInput: { Arguments: { value: 7 }, ServerName: "oc", ToolName: "my_plugin_tool" },
+    })
+
+    const contPrompt: LanguageModelV3Prompt = [
+      ...req1.prompt,
+      {
+        role: "assistant",
+        content: [{ type: "tool-call", toolCallId: relayedCall.toolCallId, toolName: "my_plugin_tool", input: { value: 7 } }],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: relayedCall.toolCallId,
+            toolName: "my_plugin_tool",
+            output: { type: "text", value: "WRAPPER_RESULT_OK" },
+          },
+        ],
+      },
+    ]
+    const s2 = await manager.runStream({ ...req1, prompt: contPrompt })
+    const parts2Promise = drainStream(s2)
+    const reply = await httpCallPromise!
+    expect(reply.result?.isError).toBeFalsy()
+    expect(reply.result?.content?.[0]?.text).toContain("WRAPPER_RESULT_OK")
+
+    proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "wrapper done" } })
+    proc.resolvePrompt(sid, { stopReason: "end_turn" })
+    const parts2 = await parts2Promise
+    expect(parts2.some((p: any) => p.toolCallId === "wrap_call_1")).toBe(false)
+    expect(parts2.some((p: any) => p.toolName === "acp_call_mcp_tool")).toBe(false)
+  })
+
+  test("permission treats registered call_mcp_tool wrapper for oc as relay, never other servers", async () => {
+    const fake = makeFakeCtx()
+    const paramsFor = (server: string) => ({
+      toolCall: {
+        toolCallId: "tc1",
+        name: "call_mcp_tool",
+        kind: "execute",
+        rawInput: { ServerName: server, ToolName: "my_plugin_tool", Arguments: {} },
+      },
+      options: [{ optionId: "allow_once", kind: "allow_once" }, { optionId: "reject_once", kind: "reject_once" }],
+    }) as any
+
+    const ocOutcome = await handleAcpPermissionRequest({
+      ctx: fake.ctx,
+      sessionID: "s1",
+      agent: "plan",
+      configuredMode: "auto",
+      params: paramsFor("oc"),
+      isRegisteredRelayTool: (tc) => tc?.name === "call_mcp_tool",
+    })
+    expect(ocOutcome).toEqual({ outcome: "selected", optionId: "allow_once" })
+    expect(fake.assertCalls).toHaveLength(0)
+
+    await handleAcpPermissionRequest({
+      ctx: fake.ctx,
+      sessionID: "s1",
+      agent: "plan",
+      configuredMode: "auto",
+      params: paramsFor("other_server"),
+      isRegisteredRelayTool: () => false,
+    })
+    expect(fake.assertCalls).toHaveLength(1)
+  })
 })
