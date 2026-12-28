@@ -124,22 +124,23 @@ test("disabling native tools preserves raw input for name and kind matches", () 
   }
 })
 
-test("model switch rewrites ACP calls/results, but not native or relayed OpenCode parts", () => {
+test("model switch rewrites provider-executed calls/results (even after metadata stripped), keeps local OpenCode parts", () => {
   const providerMetadata = { [ACP_PROVIDER_ID]: { acp: true } }
-  const openCode = { type: "tool-call", providerExecuted: true, name: "bash", input: {} }
-  const relayed = { ...openCode, providerExecuted: false, providerMetadata }
+  const relayed = { type: "tool-call", toolCallId: "r1", providerExecuted: false, name: "execute", input: { code: "1" }, providerMetadata }
+  const localBash = { type: "tool-call", toolCallId: "l1", providerExecuted: false, name: "bash", input: { command: "ls" } }
   const messages = [{ role: "assistant", content: [
-    openCode,
-      { ...openCode, name: "bash", providerMetadata },
-      { type: "tool-result", toolName: "bash", providerExecuted: true, providerMetadata, result: "ok" },
-      { ...openCode, name: undefined, toolName: "read", providerOptions: providerMetadata },
-      { ...openCode, name: "acp_old" },
+    { type: "tool-call", toolCallId: "t0", providerExecuted: true, name: "bash", input: {} },
+    { type: "tool-result", toolCallId: "t0", toolName: "bash", providerExecuted: true, result: "ok" },
+    { type: "tool-call", toolCallId: "t2", name: "bash", input: {}, providerMetadata },
+    { type: "tool-result", toolCallId: "t2", toolName: "bash", providerExecuted: true, providerMetadata, result: "ok" },
+    { type: "tool-call", toolCallId: "t3", toolName: "read", input: {}, providerOptions: providerMetadata },
     relayed,
+    localBash,
   ] }]
   sanitizeForNonAcpModel(messages)
   expect(messages[0].content).toEqual([
-    openCode,
-    { type: "text", text: "[Antigravity tool call `bash`: {}]\n[Antigravity tool `bash` result: ok]\n[Antigravity tool call `read`: {}]\n[Antigravity tool call `acp_old`: {}]" },
+    { type: "text", text: "[Antigravity tool call `bash`: {}]\n[Antigravity tool `bash` result: ok]\n[Antigravity tool call `bash`: {}]\n[Antigravity tool `bash` result: ok]\n[Antigravity tool call `read`: {}]" },
     relayed,
+    localBash,
   ])
 })

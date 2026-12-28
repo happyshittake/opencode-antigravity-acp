@@ -68,12 +68,16 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
 
       if (msg.role === "assistant") {
         const toolName = String(part.name ?? part.toolName ?? "")
+        // OpenCode strips native/providerMetadata on cross-model switches, so rely on
+        // providerExecuted (or acp metadata) — otherwise inline assistant tool-results
+        // and orphan tool_calls break OpenAI/Anthropic serializers.
         const isAcpHosted =
           (part.type === "tool-call" || part.type === "tool-result") &&
-          part.providerExecuted === true &&
-          (Boolean(part.providerMetadata?.[ACP_PROVIDER_ID]) ||
-            part.providerOptions?.[ACP_PROVIDER_ID]?.acp === true ||
-            toolName.startsWith("acp_"))
+          (part.providerExecuted === true ||
+            (part.providerExecuted !== false &&
+              (Boolean(part.providerMetadata?.[ACP_PROVIDER_ID]) ||
+                Boolean(part.providerOptions?.[ACP_PROVIDER_ID]?.acp === true) ||
+                toolName.startsWith("acp_"))))
 
         if (isAcpHosted) {
           changed = true
