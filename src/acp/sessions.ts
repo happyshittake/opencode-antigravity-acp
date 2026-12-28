@@ -308,7 +308,19 @@ function buildUsage(
     typeof activeContextUsed === "number" && Number.isFinite(activeContextUsed) && activeContextUsed > 0
       ? activeContextUsed
       : undefined
-  const inputTotal = rawInput ?? derivedInputFromTotal ?? fallbackContext
+  const cacheSum = Math.max(0, rawCacheRead ?? 0) + Math.max(0, rawCacheWrite ?? 0)
+  // agy acp reports inputTokens exclusive of cachedRead/cachedWrite (total = input + cache + output),
+  // whereas other ACP servers may report inclusive inputTokens (total = input + output).
+  const inputIsExclusive =
+    rawInput !== undefined &&
+    cacheSum > 0 &&
+    (derivedInputFromTotal !== undefined
+      ? Math.abs(derivedInputFromTotal - (rawInput + cacheSum)) <
+        Math.abs(derivedInputFromTotal - rawInput)
+      : cacheSum > rawInput)
+  const inputTotal = inputIsExclusive
+    ? Math.max(0, rawInput) + cacheSum
+    : (rawInput ?? derivedInputFromTotal ?? fallbackContext)
   const cacheRead =
     rawCacheRead !== undefined && inputTotal !== undefined
       ? Math.min(rawCacheRead, inputTotal)

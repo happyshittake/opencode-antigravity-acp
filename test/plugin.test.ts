@@ -1451,6 +1451,119 @@ describe("Token/context window usage reporting (sessions.ts)", () => {
     expect(finish.usage.inputTokens.noCache).toBe(600)
   })
 
+  test("exclusive inputTokens (agy acp 1.6.4): preserves noCache and cacheRead when cachedRead > inputTokens", async () => {
+    const cases = [
+      {
+        id: "claude-turn-2",
+        usage: {
+          inputTokens: 1470,
+          outputTokens: 5,
+          cachedReadTokens: 30291,
+          cachedWriteTokens: 0,
+          thoughtTokens: 0,
+          totalTokens: 31766,
+        },
+        expected: { total: 31761, noCache: 1470, cacheRead: 30291, cacheWrite: 0, out: 5, text: 5, reasoning: 0 },
+      },
+      {
+        id: "gemini-thought",
+        usage: {
+          inputTokens: 3102,
+          outputTokens: 86,
+          cachedReadTokens: 18625,
+          cachedWriteTokens: 0,
+          thoughtTokens: 82,
+          totalTokens: 21813,
+        },
+        expected: { total: 21727, noCache: 3102, cacheRead: 18625, cacheWrite: 0, out: 86, text: 4, reasoning: 82 },
+      },
+    ]
+
+    for (const c of cases) {
+      const registry = createSessionRegistry()
+      realRegistries.push(registry)
+      const { createProc } = makeUsageFakeProcFactory((onUpdate) => {
+        onUpdate?.("acp-usage", { sessionUpdate: "usage_update", used: c.usage.totalTokens })
+        return Promise.resolve({ stopReason: "end_turn", usage: c.usage })
+      })
+      const parts = await runPluginStream(makePlugin({ registry, createProc }), `ses-usage-excl-${c.id}`, [
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+      ])
+      const finish = parts.find((p) => p.type === "finish")
+      expect(finish.usage.inputTokens).toEqual({
+        total: c.expected.total,
+        noCache: c.expected.noCache,
+        cacheRead: c.expected.cacheRead,
+        cacheWrite: c.expected.cacheWrite,
+      })
+      expect(finish.usage.outputTokens).toEqual({
+        total: c.expected.out,
+        text: c.expected.text,
+        reasoning: c.expected.reasoning,
+      })
+    }
+  })
+
+  test("exclusive inputTokens (agy acp 1.6.4): detects exclusive accounting when inputTokens > cachedReadTokens", async () => {
+    const cases = [
+      {
+        id: "claude-turn-1",
+        usage: {
+          inputTokens: 21995,
+          outputTokens: 4,
+          cachedReadTokens: 9672,
+          cachedWriteTokens: 0,
+          thoughtTokens: 0,
+          totalTokens: 31671,
+        },
+        expected: { total: 31667, noCache: 21995, cacheRead: 9672, cacheWrite: 0 },
+      },
+      {
+        id: "read-and-write",
+        usage: {
+          inputTokens: 500,
+          outputTokens: 100,
+          cachedReadTokens: 1000,
+          cachedWriteTokens: 200,
+          totalTokens: 1800,
+        },
+        expected: { total: 1700, noCache: 500, cacheRead: 1000, cacheWrite: 200 },
+      },
+    ]
+
+    for (const c of cases) {
+      const registry = createSessionRegistry()
+      realRegistries.push(registry)
+      const { createProc } = makeUsageFakeProcFactory(() =>
+        Promise.resolve({ stopReason: "end_turn", usage: c.usage }),
+      )
+      const parts = await runPluginStream(makePlugin({ registry, createProc }), `ses-usage-excl-gt-${c.id}`, [
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+      ])
+      expect(parts.find((p) => p.type === "finish")?.usage.inputTokens).toEqual(c.expected)
+    }
+  })
+
+  test("exclusive inputTokens without totalTokens when cached tokens exceed inputTokens", async () => {
+    const registry = createSessionRegistry()
+    realRegistries.push(registry)
+    const { createProc } = makeUsageFakeProcFactory(() =>
+      Promise.resolve({
+        stopReason: "end_turn",
+        usage: { inputTokens: 1470, outputTokens: 5, cachedReadTokens: 30291 },
+      }),
+    )
+    const parts = await runPluginStream(makePlugin({ registry, createProc }), "ses-usage-excl-no-total", [
+      { role: "user", content: [{ type: "text", text: "hello" }] },
+    ])
+    expect(parts.find((p) => p.type === "finish")?.usage.inputTokens).toEqual({
+      total: 31761,
+      noCache: 1470,
+      cacheRead: 30291,
+      cacheWrite: undefined,
+    })
+  })
+
   test("usage_update used as fallback when prompt omits usage; used:0 ignored", async () => {
     {
       const registry = createSessionRegistry()
