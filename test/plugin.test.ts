@@ -1072,12 +1072,15 @@ describe("Review Focus #5: hot-reload handover and cross-model sanitization", ()
     const suffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`
     const moduleA = await import(`../src/index.ts?reload_test_a=${suffix}`)
     const moduleB = await import(`../src/index.ts?reload_test_b=${suffix}`)
-    realRegistries.push(moduleA.defaultRegistry)
-    if (moduleA.defaultRegistry !== moduleB.defaultRegistry) realRegistries.push(moduleB.defaultRegistry)
+    realRegistries.push(moduleB.defaultRegistry)
+    if (moduleA.defaultRegistry !== moduleB.defaultRegistry) realRegistries.push(moduleA.defaultRegistry)
 
     expect(moduleA.makePlugin).not.toBe(moduleB.makePlugin)
-    expect(moduleA.defaultRegistry).toBe(moduleB.defaultRegistry)
-    expect((globalThis as any)[Symbol.for("opencode-antigravity-acp.sessionRegistry.v1")]).toBe(moduleA.defaultRegistry)
+    // Each cache-busted module keeps its own registry facade so reloaded code runs,
+    // while the mutable handover state is shared across module evaluations.
+    expect(moduleA.defaultRegistry).not.toBe(moduleB.defaultRegistry)
+    expect((globalThis as any)[Symbol.for("opencode-antigravity-acp.sessionRegistry.state.v1")]).toBeDefined()
+    expect((globalThis as any)[Symbol.for("opencode-antigravity-acp.sessionRegistry.v1")]).toBe(moduleB.defaultRegistry)
 
     const procs: any[] = []
     const createProc = (opts: any): AcpProcess => {

@@ -2686,147 +2686,150 @@ class SessionManagerImpl implements AcpSessionManager {
 
 let sideCallSeq = 0
 const SHARED_SESSION_REGISTRY_SYMBOL = Symbol.for("opencode-antigravity-acp.sessionRegistry.v1")
+const SHARED_SESSION_STATE_SYMBOL = Symbol.for("opencode-antigravity-acp.sessionRegistry.state.v1")
 
 // ---------------------------------------------------------------------------
 // Registry with module-instance reload handover
 // ---------------------------------------------------------------------------
 
-export function createSessionRegistry(): {
+function createRegistryState(): RegistryState {
+  const state: RegistryState = {
+    liveEntries: new Map(),
+    handoverEntries: new Map(),
+    relayRoutes: new Map(),
+    activeSideTurns: new Set(),
+    sideProcs: new Set(),
+    relayServers: new Set(),
+    managers: new Set(),
+    cooldownsByBucket: new Map(),
+    intentionallyDisposed: new WeakSet(),
+    activeScopes: 0,
+    handoverMs: HANDOVER_MS,
+    disposeEntry: async () => {},
+    disposeSideResources: async () => {},
+    stopRelay: async () => {},
+    detachManager: async () => {},
+    closeAll: async () => {},
+  }
+  bindRegistryState(state)
+  return state
+}
+
+function bindRegistryState(state: RegistryState): void {
+  state.disposeEntry = async (entry, opts) => {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer)
+      entry.idleTimer = undefined
+    }
+    if (opts?.closeStreamsOnly) {
+      entry.owner.closeEntryStreamsCleanly(entry, "Session closed")
+    } else if (entry.activeTurn && !entry.activeTurn.done) {
+      entry.owner.closeEntryStreamsCleanly(entry, "Session closed")
+    }
+    const proc = entry.process?.proc
+    entry.process = undefined
+    entry.lastModelId = undefined
+    entry.lastModeApplied = undefined
+    entry.settlingPrompt = undefined
+    entry.settlingProc = undefined
+    entry.activeTurn = undefined
+    if (proc) {
+      state.intentionallyDisposed.add(proc)
+      await proc.dispose().catch(() => {})
+    }
+  }
+  state.disposeSideResources = async () => {
+    for (const turn of [...state.activeSideTurns]) {
+      closeTurnStreamCleanly(turn, "Session closed")
+      if (turn.beforeClose) await turn.beforeClose().catch(() => {})
+      turn.onDone?.()
+    }
+    state.activeSideTurns.clear()
+    for (const proc of [...state.sideProcs]) {
+      state.intentionallyDisposed.add(proc)
+      await proc.dispose().catch(() => {})
+    }
+    state.sideProcs.clear()
+    // Allow MCP HTTP responses to flush before relay servers are stopped.
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+  state.stopRelay = async () => {
+    for (const server of [...state.relayServers]) {
+      await server.stop().catch(() => {})
+    }
+    state.relayServers.clear()
+    state.relayServer = undefined
+    state.relayStart = undefined
+    for (const entry of [...state.liveEntries.values(), ...state.handoverEntries.values()]) {
+      entry.relayUrl = undefined
+    }
+  }
+  state.detachManager = async (manager) => {
+    if (manager.detached) return
+    manager.detached = true
+    state.managers.delete(manager)
+    state.activeScopes = Math.max(0, state.activeScopes - 1)
+
+    if (state.activeScopes === 0) {
+      // Move live entries into handover holding map and arm ONE handover timer.
+      for (const [id, entry] of state.liveEntries) {
+        if (entry.idleTimer) {
+          clearTimeout(entry.idleTimer)
+          entry.idleTimer = undefined
+        }
+        state.handoverEntries.set(id, entry)
+      }
+      state.liveEntries.clear()
+      if (state.handoverTimer) clearTimeout(state.handoverTimer)
+      const timer = setTimeout(() => {
+        if (state.handoverTimer === timer) state.handoverTimer = undefined
+        void (async () => {
+          const held = [...state.handoverEntries.values()]
+          state.handoverEntries.clear()
+          for (const entry of held) {
+            await state.disposeEntry(entry)
+          }
+          await state.disposeSideResources()
+          await state.stopRelay()
+          state.relayRoutes.clear()
+        })().catch(() => {})
+      }, state.handoverMs)
+      timer.unref?.()
+      state.handoverTimer = timer
+    } else {
+      // Remaining attached managers take over ownership of surviving entries.
+      const nextOwner = [...state.managers][0]
+      if (nextOwner) {
+        for (const entry of state.liveEntries.values()) {
+          if (entry.owner === manager) entry.owner = nextOwner
+        }
+      }
+    }
+  }
+  state.closeAll = async () => {
+    if (state.handoverTimer) {
+      clearTimeout(state.handoverTimer)
+      state.handoverTimer = undefined
+    }
+    const all = new Set<Entry>([...state.liveEntries.values(), ...state.handoverEntries.values()])
+    state.liveEntries.clear()
+    state.handoverEntries.clear()
+    for (const entry of all) {
+      await state.disposeEntry(entry)
+    }
+    await state.disposeSideResources()
+    await state.stopRelay()
+    state.relayRoutes.clear()
+    for (const m of state.managers) m.detached = true
+    state.managers.clear()
+    state.activeScopes = 0
+  }
+}
+
+function registryFromState(state: RegistryState): {
   attach(input: SessionAttachInput): Effect.Effect<AcpSessionManager, never, Scope.Scope>
   close(): Effect.Effect<void>
 } {
-  const liveEntries = new Map<string, Entry>()
-  const handoverEntries = new Map<string, Entry>()
-  const relayRoutes = new Map<string, RelayRoute>()
-  const activeSideTurns = new Set<ActiveTurn>()
-  const sideProcs = new Set<AcpProcess>()
-  const relayServers = new Set<McpRelayServer>()
-  const managers = new Set<SessionManagerImpl>()
-  const cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>()
-  const intentionallyDisposed = new WeakSet<AcpProcess>()
-
-  const state: RegistryState & { handoverTimer?: ReturnType<typeof setTimeout> } = {
-    liveEntries,
-    handoverEntries,
-    relayRoutes,
-    activeSideTurns,
-    sideProcs,
-    relayServers,
-    managers,
-    cooldownsByBucket,
-    intentionallyDisposed,
-    activeScopes: 0,
-    handoverMs: HANDOVER_MS,
-    async disposeEntry(entry, opts) {
-      if (entry.idleTimer) {
-        clearTimeout(entry.idleTimer)
-        entry.idleTimer = undefined
-      }
-      if (opts?.closeStreamsOnly) {
-        entry.owner.closeEntryStreamsCleanly(entry, "Session closed")
-      } else if (entry.activeTurn && !entry.activeTurn.done) {
-        entry.owner.closeEntryStreamsCleanly(entry, "Session closed")
-      }
-      const proc = entry.process?.proc
-      entry.process = undefined
-      entry.lastModelId = undefined
-      entry.lastModeApplied = undefined
-      entry.settlingPrompt = undefined
-      entry.settlingProc = undefined
-      entry.activeTurn = undefined
-      if (proc) {
-        intentionallyDisposed.add(proc)
-        await proc.dispose().catch(() => {})
-      }
-    },
-    async disposeSideResources() {
-      for (const turn of [...activeSideTurns]) {
-        closeTurnStreamCleanly(turn, "Session closed")
-        if (turn.beforeClose) await turn.beforeClose().catch(() => {})
-        turn.onDone?.()
-      }
-      activeSideTurns.clear()
-      for (const proc of [...sideProcs]) {
-        intentionallyDisposed.add(proc)
-        await proc.dispose().catch(() => {})
-      }
-      sideProcs.clear()
-      // Allow MCP HTTP responses to flush before relay servers are stopped.
-      await new Promise((resolve) => setTimeout(resolve, 0))
-    },
-    async stopRelay() {
-      for (const server of relayServers) {
-        await server.stop().catch(() => {})
-      }
-      relayServers.clear()
-      state.relayServer = undefined
-      state.relayStart = undefined
-      for (const entry of [...liveEntries.values(), ...handoverEntries.values()]) {
-        entry.relayUrl = undefined
-      }
-    },
-    async detachManager(manager) {
-      if (manager.detached) return
-      manager.detached = true
-      managers.delete(manager)
-      state.activeScopes = Math.max(0, state.activeScopes - 1)
-
-      if (state.activeScopes === 0) {
-        // Move live entries into handover holding map and arm ONE handover timer.
-        for (const [id, entry] of liveEntries) {
-          if (entry.idleTimer) {
-            clearTimeout(entry.idleTimer)
-            entry.idleTimer = undefined
-          }
-          handoverEntries.set(id, entry)
-        }
-        liveEntries.clear()
-        if (state.handoverTimer) clearTimeout(state.handoverTimer)
-        const timer = setTimeout(() => {
-          if (state.handoverTimer === timer) state.handoverTimer = undefined
-          void (async () => {
-            const held = [...handoverEntries.values()]
-            handoverEntries.clear()
-            for (const entry of held) {
-              await state.disposeEntry(entry)
-            }
-            await state.disposeSideResources()
-            await state.stopRelay()
-            relayRoutes.clear()
-          })().catch(() => {})
-        }, state.handoverMs)
-        timer.unref?.()
-        state.handoverTimer = timer
-      } else {
-        // Remaining attached managers take over ownership of surviving entries.
-        const nextOwner = [...managers][0]
-        if (nextOwner) {
-          for (const entry of liveEntries.values()) {
-            if (entry.owner === manager) entry.owner = nextOwner
-          }
-        }
-      }
-    },
-    async closeAll() {
-      if (state.handoverTimer) {
-        clearTimeout(state.handoverTimer)
-        state.handoverTimer = undefined
-      }
-      const all = new Set<Entry>([...liveEntries.values(), ...handoverEntries.values()])
-      liveEntries.clear()
-      handoverEntries.clear()
-      for (const entry of all) {
-        await state.disposeEntry(entry)
-      }
-      await state.disposeSideResources()
-      await state.stopRelay()
-      relayRoutes.clear()
-      for (const m of managers) m.detached = true
-      managers.clear()
-      state.activeScopes = 0
-    },
-  }
-
   return {
     attach(input) {
       return Effect.gen(function* () {
@@ -2835,11 +2838,11 @@ export function createSessionRegistry(): {
           clearTimeout(state.handoverTimer)
           state.handoverTimer = undefined
         }
-        for (const [id, entry] of handoverEntries) {
+        for (const [id, entry] of state.handoverEntries) {
           entry.owner = manager
-          liveEntries.set(id, entry)
+          state.liveEntries.set(id, entry)
         }
-        handoverEntries.clear()
+        state.handoverEntries.clear()
 
         // Track settings mode fallback for getState on unstarted sessions.
         state.managers.add(manager)
@@ -2858,13 +2861,28 @@ export function createSessionRegistry(): {
   }
 }
 
-/** A registry shared even by cache-busted evaluations of the plugin entry module. */
+export function createSessionRegistry(): {
+  attach(input: SessionAttachInput): Effect.Effect<AcpSessionManager, never, Scope.Scope>
+  close(): Effect.Effect<void>
+} {
+  return registryFromState(createRegistryState())
+}
+
+/**
+ * Shared across cache-busted evaluations of the plugin entry module. Only the mutable
+ * handover state is shared; each evaluation builds its own registry facade so managers
+ * created after a reload use that reload's SessionManagerImpl instead of pinning the
+ * classes/functions captured by the first module evaluation.
+ */
 export function getSharedSessionRegistry(): ReturnType<typeof createSessionRegistry> {
-  const existing = Reflect.get(globalThis, SHARED_SESSION_REGISTRY_SYMBOL) as
-    | ReturnType<typeof createSessionRegistry>
-    | undefined
-  if (existing) return existing
-  const registry = createSessionRegistry()
+  let state = Reflect.get(globalThis, SHARED_SESSION_STATE_SYMBOL) as RegistryState | undefined
+  if (state) {
+    bindRegistryState(state)
+  } else {
+    state = createRegistryState()
+    Reflect.set(globalThis, SHARED_SESSION_STATE_SYMBOL, state)
+  }
+  const registry = registryFromState(state)
   Reflect.set(globalThis, SHARED_SESSION_REGISTRY_SYMBOL, registry)
   return registry
 }
