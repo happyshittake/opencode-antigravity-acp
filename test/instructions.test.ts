@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
+import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk/provider"
 import type { Plugin } from "@opencode/plugin/effect"
 import { Effect } from "effect"
 import { ACP_PROVIDER_ID } from "../src/history-sanitizer.js"
@@ -14,6 +14,7 @@ import {
   extractLateSystemAppend,
   extractLateSystemTexts,
   extractOpenCodeInstructions,
+  formatSubagentGuidance,
   registerInstructions,
   type SystemPartLike,
 } from "../src/instructions.js"
@@ -279,6 +280,90 @@ describe("composeSystemPromptAppend", () => {
 
     expect(composeSystemPromptAppend({ isPrimaryOrBranch: false, prompt: [] })).toBe("")
   })
+
+  test("includes deterministic OpenCode subagent routing and schema arguments when subagentTool is provided", () => {
+    const subagentA: LanguageModelV3FunctionTool = {
+      type: "function",
+      name: "subagent",
+      description: "Launch an OpenCode subagent",
+      inputSchema: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string", description: "Resume an existing subagent session" },
+          prompt: { type: "string", description: "Task prompt\nSecond line ignored" },
+          background: { type: "boolean", description: "Run asynchronously" },
+          agent: { type: "string", enum: ["explore", "general", "build"], description: "Target agent" },
+          description: { type: "string", description: "Short summary" },
+        },
+        required: ["prompt", "agent", "description"],
+      },
+    }
+    const subagentReordered: LanguageModelV3FunctionTool = {
+      ...subagentA,
+      inputSchema: {
+        type: "object",
+        properties: {
+          agent: subagentA.inputSchema.properties.agent,
+          description: subagentA.inputSchema.properties.description,
+          prompt: subagentA.inputSchema.properties.prompt,
+          background: subagentA.inputSchema.properties.background,
+          sessionID: subagentA.inputSchema.properties.sessionID,
+        },
+        required: ["agent", "description", "prompt"],
+      },
+    }
+
+    const guidance = formatSubagentGuidance(subagentA)
+    expect(guidance).toBe(formatSubagentGuidance(subagentReordered))
+    expect(guidance).toContain("<subagent_routing>")
+    expect(guidance).toContain('ServerName: "oc"')
+    expect(guidance).toContain('ToolName: "subagent"')
+    expect(guidance).toContain("invoke_subagent")
+    expect(guidance).toContain("define_subagent")
+    expect(guidance).toContain("manage_subagents")
+    expect(guidance).toContain('`agent` ("explore" | "general" | "build", required): Target agent')
+    expect(guidance).toContain("`description` (string, required): Short summary")
+    expect(guidance).toContain("`prompt` (string, required): Task prompt")
+    expect(guidance).not.toContain("Second line ignored")
+    expect(guidance).toContain("`background` (boolean, optional): Run asynchronously")
+    expect(guidance).toContain("`sessionID` (string, optional): Resume an existing subagent session")
+    // Required parameters appear before optional parameters.
+    expect(guidance.indexOf("`prompt`")).toBeLessThan(guidance.indexOf("`background`"))
+
+    const append = composeSystemPromptAppend({
+      isPrimaryOrBranch: true,
+      subagentTool: subagentA,
+      role: "Build role",
+      instructions: AGENTS_MD,
+      prompt: [],
+    })
+    expect(append).toBe(
+      [RUNTIME_INFO_BLOCK, guidance, "# Agent role (from OpenCode)\nBuild role", AGENTS_MD].join("\n\n"),
+    )
+
+    // Standalone utility calls omit subagent routing even if a tool is passed.
+    expect(
+      composeSystemPromptAppend({
+        isPrimaryOrBranch: false,
+        subagentTool: subagentA,
+        prompt: [{ role: "system", content: "utility only" }],
+      }),
+    ).toBe("utility only")
+  })
+
+  test("handles subagentTool with empty or missing inputSchema properties cleanly", () => {
+    const bareSubagent: LanguageModelV3FunctionTool = {
+      type: "function",
+      name: "subagent",
+      description: "Launch an OpenCode subagent",
+      inputSchema: { type: "object" },
+    }
+    const guidance = formatSubagentGuidance(bareSubagent)
+    expect(guidance).toContain("<subagent_routing>")
+    expect(guidance).toContain('ServerName: "oc"')
+    expect(guidance).toContain('ToolName: "subagent"')
+    expect(guidance).not.toContain("`Arguments` for")
+  })
 })
 
 describe("extractLateSystemAppend", () => {
@@ -403,6 +488,57 @@ describe("AcpLanguageModel late plugin capture", () => {
     } as any)
 
     expect(captured.systemPromptAppend).toContain("LATE_ONLY_SYSTEM_TEXT without prior hook options")
+  })
+
+  test("appends OpenCode subagent routing in doStream only when subagent tool is active", async () => {
+    const captured: any[] = []
+    const fakeSessions = {
+      directory: "/tmp",
+      runStream: async (req: any) => {
+        captured.push(req)
+        return new ReadableStream()
+      },
+    }
+    const model = new AcpLanguageModel("gemini-4-neon", fakeSessions as any, {
+      includeDefaultCustomizations: false,
+      mode: "auto",
+    } as any)
+    const subagentTool: LanguageModelV3FunctionTool = {
+      type: "function",
+      name: "subagent",
+      description: "Launch subagent",
+      inputSchema: {
+        type: "object",
+        properties: {
+          agent: { type: "string", description: "Agent name" },
+          prompt: { type: "string", description: "Task prompt" },
+        },
+        required: ["agent", "prompt"],
+      },
+    }
+
+    await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "delegate this" }] }],
+      headers: { "x-opencode-session-id": "s-sub", "x-opencode-request-kind": "primary" },
+      tools: [subagentTool],
+    } as any)
+    await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "no tools" }] }],
+      headers: { "x-opencode-session-id": "s-sub", "x-opencode-request-kind": "primary" },
+      tools: [subagentTool],
+      toolChoice: { type: "none" },
+    } as any)
+    await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "other tools only" }] }],
+      headers: { "x-opencode-session-id": "s-sub", "x-opencode-request-kind": "primary" },
+      tools: [{ type: "function", name: "execute", description: "Code mode", inputSchema: { type: "object" } }],
+    } as any)
+
+    expect(captured).toHaveLength(3)
+    expect(captured[0].systemPromptAppend).toContain("<subagent_routing>")
+    expect(captured[0].systemPromptAppend).toContain("`agent` (string, required): Agent name")
+    expect(captured[1].systemPromptAppend).not.toContain("<subagent_routing>")
+    expect(captured[2].systemPromptAppend).not.toContain("<subagent_routing>")
   })
 })
 

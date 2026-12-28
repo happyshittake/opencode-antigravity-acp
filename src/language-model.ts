@@ -96,22 +96,23 @@ export class AcpLanguageModel implements LanguageModelV3 {
           : undefined
     const isPrimaryOrBranch = kind === "primary" || sourceID !== undefined
 
+    const tools: LanguageModelV3FunctionTool[] =
+      options.toolChoice?.type === "none"
+        ? []
+        : (options.tools ?? []).filter((t): t is LanguageModelV3FunctionTool => t.type === "function")
+
     const directory =
       (this.sessions as { readonly directory?: string }).directory ?? process.cwd()
     const preamble = readAcpPreamble(sessionID, directory)
     const systemPromptAppend = composeSystemPromptAppend({
       isPrimaryOrBranch,
+      subagentTool: tools.find((t) => t.name === "subagent"),
       role,
       instructions,
       lateSystemTexts,
       preamble,
       prompt: options.prompt,
     })
-
-    const tools: LanguageModelV3FunctionTool[] =
-      options.toolChoice?.type === "none"
-        ? []
-        : (options.tools ?? []).filter((t): t is LanguageModelV3FunctionTool => t.type === "function")
 
     const req: AcpRunRequest = {
       sessionID: kind === "primary" ? sessionID : undefined,
