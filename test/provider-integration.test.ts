@@ -125,8 +125,13 @@ function makeFakeCtx(initialStorage: Record<string, unknown> = {}) {
     list: () => Array.from(integrationItems.values()),
     get: (id: string) => integrationItems.get(String(id)),
     update: (id: string, fn: (i: { id: string; name: string }) => void) => {
-      const item = integrationItems.get(String(id))
-      if (item) fn(item)
+      const key = String(id)
+      let item = integrationItems.get(key)
+      if (!item) {
+        item = { id: key, name: key }
+        integrationItems.set(key, item)
+      }
+      fn(item)
     },
     remove: (id: string) => {
       integrationItems.delete(String(id))

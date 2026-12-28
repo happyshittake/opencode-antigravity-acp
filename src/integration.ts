@@ -25,11 +25,9 @@ export function registerIntegration(
 ): Effect.Effect<void, never, Scope.Scope> {
   return Effect.gen(function* () {
     yield* ctx.integration.transform((editor) => {
-      if (typeof editor.get === "function" && editor.get(ACP_PROVIDER_ID)) {
-        editor.update(ACP_PROVIDER_ID, (integration) => {
-          integration.name = "Antigravity (ACP)"
-        })
-      }
+      editor.update(ACP_PROVIDER_ID, (integration) => {
+        integration.name = "Antigravity (ACP)"
+      })
       editor.method.update({
         integrationID: ACP_PROVIDER_ID,
         method: {
