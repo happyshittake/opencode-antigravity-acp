@@ -1750,6 +1750,209 @@ describe("extra edge cases (sync, multi-step relay, fallbacks)", () => {
     await stream4Promise
   }, 15_000)
 
+  test("relayed MCP flush reports single-step input and cumulative-per-flush output without double counting", async () => {
+    const harness = makeHarness()
+    const fake = makeFakeCtx()
+    const registry = createSessionRegistry()
+    const { manager, scope } = await attachInScope(registry, harness, fake, { idleMs: 60_000 })
+    cleanups.push(async () => {
+      await closeScope(scope)
+      await Effect.runPromise(registry.close())
+    })
+
+    const step1 = {
+      inputTokens: 2745,
+      outputTokens: 618,
+      cachedReadTokens: 19775,
+      cachedWriteTokens: 0,
+      thoughtTokens: 575,
+      totalTokens: 23138,
+    }
+    const step2 = {
+      inputTokens: 5764,
+      outputTokens: 695,
+      cachedReadTokens: 40451,
+      cachedWriteTokens: 0,
+      thoughtTokens: 609,
+      totalTokens: 46910,
+    }
+    const step3 = {
+      inputTokens: 9500,
+      outputTokens: 710,
+      cachedReadTokens: 70000,
+      cachedWriteTokens: 0,
+      thoughtTokens: 620,
+      totalTokens: 80210,
+    }
+
+    let mcpUrl = ""
+    let mcpAuth = ""
+    let mcpCall: Promise<any> | undefined
+
+    harness.onPrompt = (proc, sid) => {
+      const mcp = proc.newSessionCalls.at(-1)?.mcpServers?.[0] ?? proc.resumeSessionCalls.at(-1)?.mcpServers?.[0]
+      if (!mcp) return
+      mcpUrl = mcp.url
+      mcpAuth = mcp.headers.find((h: { name: string }) => h.name === "Authorization")?.value
+      proc.emit(sid, { sessionUpdate: "usage_update", used: 23138, _meta: { antigravity: { turnUsage: step1 } } })
+      proc.emit(sid, { sessionUpdate: "usage_update", used: 23772, _meta: { antigravity: { turnUsage: step2 } } })
+      mcpCall = fetch(mcpUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: mcpAuth },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "my_plugin_tool", arguments: { value: 7 } },
+        }),
+      }).then((r) => r.json())
+    }
+
+    const lm = new AcpLanguageModel("claude-test", manager, () => DEFAULT_SETTINGS)
+    const headers = { "x-opencode-session-id": "s-mcp-usage", "x-opencode-request-kind": "primary" }
+    const prompt = userPrompt("run mcp tool")
+
+    const res1 = await lm.doStream({ prompt, headers, tools: [customPluginTool] })
+    const s1 = await drainStream(res1.stream)
+    const call = s1.find((p) => p.type === "tool-call") as Extract<LanguageModelV3StreamPart, { type: "tool-call" }>
+    expect(call).toBeDefined()
+    expect(JSON.parse(call.input)).toEqual({ value: 7 })
+    const finish1 = s1.findLast((p) => p.type === "finish") as Extract<LanguageModelV3StreamPart, { type: "finish" }>
+    expect(finish1.finishReason.unified).toBe("tool-calls")
+    expect(finish1.usage.inputTokens).toEqual({
+      total: 23695,
+      noCache: 3019,
+      cacheRead: 20676,
+      cacheWrite: 0,
+    })
+    expect(finish1.usage.outputTokens).toEqual({ total: 695, text: 86, reasoning: 609 })
+
+    const contPrompt: LanguageModelV3Prompt = [
+      ...prompt,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "my_plugin_tool", input: { value: 7 } }] },
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "my_plugin_tool", output: { type: "text", value: "MCP_OK" } }],
+      },
+    ]
+    const res2 = await lm.doStream({ prompt: contPrompt, headers, tools: [customPluginTool] })
+    const s2Promise = drainStream(res2.stream)
+
+    const mcpReply = await mcpCall!
+    expect(mcpReply.result.content[0].text).toBe("MCP_OK")
+
+    const sid = harness.procs[0]!.promptCalls[0]!.sessionId
+    harness.procs[0]!.emit(sid, {
+      sessionUpdate: "usage_update",
+      used: 33285,
+      _meta: { antigravity: { turnUsage: step3 } },
+    })
+    harness.procs[0]!.emit(sid, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "MCP_DONE" },
+    })
+    harness.procs[0]!.resolvePrompt(sid, { stopReason: "end_turn", usage: step3 })
+
+    const s2 = await s2Promise
+    expect(s2.some((p) => p.type === "text-delta" && p.delta === "MCP_DONE")).toBe(true)
+    const finish2 = s2.findLast((p) => p.type === "finish") as Extract<LanguageModelV3StreamPart, { type: "finish" }>
+    expect(finish2.finishReason.unified).toBe("stop")
+    expect(finish2.usage.inputTokens).toEqual({
+      total: 33285,
+      noCache: 3736,
+      cacheRead: 29549,
+      cacheWrite: 0,
+    })
+    expect(finish2.usage.outputTokens).toEqual({ total: 15, text: 4, reasoning: 11 })
+  }, 15_000)
+
+  test("relayed MCP flush before any usage_update emits empty usage without losing continuation output", async () => {
+    const harness = makeHarness()
+    const fake = makeFakeCtx()
+    const registry = createSessionRegistry()
+    const { manager, scope } = await attachInScope(registry, harness, fake, { idleMs: 60_000 })
+    cleanups.push(async () => {
+      await closeScope(scope)
+      await Effect.runPromise(registry.close())
+    })
+
+    const step1 = {
+      inputTokens: 2745,
+      outputTokens: 618,
+      cachedReadTokens: 19775,
+      cachedWriteTokens: 0,
+      thoughtTokens: 575,
+      totalTokens: 23138,
+    }
+
+    let mcpCall: Promise<any> | undefined
+    harness.onPrompt = (proc) => {
+      const mcp = proc.newSessionCalls.at(-1)?.mcpServers?.[0] ?? proc.resumeSessionCalls.at(-1)?.mcpServers?.[0]
+      if (!mcp) return
+      mcpCall = fetch(mcp.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: mcp.headers.find((h: { name: string }) => h.name === "Authorization")?.value,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "my_plugin_tool", arguments: { value: 8 } },
+        }),
+      }).then((r) => r.json())
+    }
+
+    const lm = new AcpLanguageModel("claude-test", manager, () => DEFAULT_SETTINGS)
+    const headers = { "x-opencode-session-id": "s-mcp-usage-early", "x-opencode-request-kind": "primary" }
+    const prompt = userPrompt("early mcp")
+
+    const res1 = await lm.doStream({ prompt, headers, tools: [customPluginTool] })
+    const s1 = await drainStream(res1.stream)
+    const call = s1.find((p) => p.type === "tool-call") as Extract<LanguageModelV3StreamPart, { type: "tool-call" }>
+    expect(call).toBeDefined()
+    const finish1 = s1.findLast((p) => p.type === "finish") as Extract<LanguageModelV3StreamPart, { type: "finish" }>
+    expect(finish1.finishReason.unified).toBe("tool-calls")
+    expect(finish1.usage.inputTokens.total).toBeUndefined()
+    expect(finish1.usage.outputTokens.total).toBeUndefined()
+
+    const contPrompt: LanguageModelV3Prompt = [
+      ...prompt,
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "my_plugin_tool", input: { value: 8 } }] },
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "my_plugin_tool", output: { type: "text", value: "EARLY_OK" } }],
+      },
+    ]
+    const res2 = await lm.doStream({ prompt: contPrompt, headers, tools: [customPluginTool] })
+    const s2Promise = drainStream(res2.stream)
+
+    await mcpCall!
+    const sid = harness.procs[0]!.promptCalls[0]!.sessionId
+    harness.procs[0]!.emit(sid, {
+      sessionUpdate: "usage_update",
+      used: 23138,
+      _meta: { antigravity: { turnUsage: step1 } },
+    })
+    harness.procs[0]!.emit(sid, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "EARLY_DONE" },
+    })
+    harness.procs[0]!.resolvePrompt(sid, { stopReason: "end_turn", usage: step1 })
+
+    const s2 = await s2Promise
+    const finish2 = s2.findLast((p) => p.type === "finish") as Extract<LanguageModelV3StreamPart, { type: "finish" }>
+    expect(finish2.finishReason.unified).toBe("stop")
+    expect(finish2.usage.inputTokens).toEqual({
+      total: 22520,
+      noCache: 2745,
+      cacheRead: 19775,
+      cacheWrite: 0,
+    })
+    expect(finish2.usage.outputTokens).toEqual({ total: 618, text: 43, reasoning: 575 })
+  }, 15_000)
+
   test("quota error streamed via agent_message_chunk trips pool breaker and emits real error chunk", async () => {
     const harness = makeHarness()
     const fake = makeFakeCtx()

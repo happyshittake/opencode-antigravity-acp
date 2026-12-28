@@ -30,6 +30,7 @@ import {
   type AcpProcessOptions,
   type AcpPromptResult,
   type AcpSessionUpdate,
+  type AcpUsage,
 } from "./client.js"
 import { logNativeTool } from "./debug-tools-log.js"
 import { mapNativeTool } from "./native-tool-map.js"
@@ -287,19 +288,92 @@ export function extractToolResultsFromPrompt(
   return results
 }
 
-function buildUsage(
-  raw?: AcpPromptResult["usage"],
-  activeContextUsed?: number,
-): LanguageModelV3Usage {
-  const r = raw as (NonNullable<AcpPromptResult["usage"]> & Record<string, unknown>) | undefined
+interface NormalizedAcpUsage {
+  readonly inputTokens?: number
+  readonly outputTokens?: number
+  readonly cachedReadTokens?: number
+  readonly cachedWriteTokens?: number
+  readonly thoughtTokens?: number
+  readonly totalTokens?: number
+}
+
+const USAGE_KEYS: ReadonlyArray<keyof NormalizedAcpUsage> = [
+  "inputTokens",
+  "outputTokens",
+  "cachedReadTokens",
+  "cachedWriteTokens",
+  "thoughtTokens",
+  "totalTokens",
+]
+
+function normalizeAcpUsage(raw?: AcpUsage): NormalizedAcpUsage | undefined {
+  const r = raw as (AcpUsage & Record<string, unknown>) | undefined
+  if (!r) return undefined
   const asNum = (v: unknown): number | undefined =>
     typeof v === "number" && Number.isFinite(v) ? v : undefined
-  const rawInput = asNum(r?.inputTokens) ?? asNum(r?.input_tokens)
-  const rawOutput = asNum(r?.outputTokens) ?? asNum(r?.output_tokens)
-  const rawTotal = asNum(r?.totalTokens) ?? asNum(r?.total_tokens)
-  const rawCacheRead = asNum(r?.cachedReadTokens) ?? asNum(r?.cached_read_tokens)
-  const rawCacheWrite = asNum(r?.cachedWriteTokens) ?? asNum(r?.cached_write_tokens)
-  const reasoning = asNum(r?.thoughtTokens) ?? asNum(r?.thought_tokens)
+  const normalized: NormalizedAcpUsage = {
+    inputTokens: asNum(r.inputTokens) ?? asNum(r.input_tokens),
+    outputTokens: asNum(r.outputTokens) ?? asNum(r.output_tokens),
+    cachedReadTokens: asNum(r.cachedReadTokens) ?? asNum(r.cached_read_tokens),
+    cachedWriteTokens: asNum(r.cachedWriteTokens) ?? asNum(r.cached_write_tokens),
+    thoughtTokens: asNum(r.thoughtTokens) ?? asNum(r.thought_tokens),
+    totalTokens: asNum(r.totalTokens) ?? asNum(r.total_tokens),
+  }
+  if (USAGE_KEYS.every((key) => normalized[key] === undefined)) return undefined
+  return normalized
+}
+
+function isMonotonicCumulative(curr: NormalizedAcpUsage, prev: NormalizedAcpUsage): boolean {
+  for (const key of USAGE_KEYS) {
+    const c = curr[key]
+    const p = prev[key]
+    if (c !== undefined && p !== undefined && c < p) return false
+  }
+  return true
+}
+
+function hasPositiveDelta(curr: NormalizedAcpUsage, prev: NormalizedAcpUsage): boolean {
+  if (!isMonotonicCumulative(curr, prev)) return false
+  for (const key of USAGE_KEYS) {
+    const c = curr[key]
+    const p = prev[key]
+    if (c === undefined) continue
+    if (p === undefined ? c > 0 : c > p) return true
+  }
+  return false
+}
+
+function diffNormalizedUsage(curr: NormalizedAcpUsage, prev?: NormalizedAcpUsage): NormalizedAcpUsage {
+  const out: Partial<Record<keyof NormalizedAcpUsage, number>> = {}
+  for (const key of USAGE_KEYS) {
+    const c = curr[key]
+    if (c === undefined) continue
+    out[key] = Math.max(0, c - (prev?.[key] ?? 0))
+  }
+  return out
+}
+
+function combineUsageParts(
+  inputUsage: LanguageModelV3Usage,
+  outputUsage: LanguageModelV3Usage,
+): LanguageModelV3Usage {
+  return {
+    inputTokens: inputUsage.inputTokens,
+    outputTokens: outputUsage.outputTokens,
+  }
+}
+
+function buildUsage(
+  raw?: AcpUsage,
+  activeContextUsed?: number,
+): LanguageModelV3Usage {
+  const normalized = normalizeAcpUsage(raw)
+  const rawInput = normalized?.inputTokens
+  const rawOutput = normalized?.outputTokens
+  const rawTotal = normalized?.totalTokens
+  const rawCacheRead = normalized?.cachedReadTokens
+  const rawCacheWrite = normalized?.cachedWriteTokens
+  const reasoning = normalized?.thoughtTokens
   const derivedInputFromTotal =
     rawTotal !== undefined && rawOutput !== undefined
       ? Math.max(0, rawTotal - rawOutput)
@@ -318,21 +392,34 @@ function buildUsage(
       ? Math.abs(derivedInputFromTotal - (rawInput + cacheSum)) <
         Math.abs(derivedInputFromTotal - rawInput)
       : cacheSum > rawInput)
-  const inputTotal = inputIsExclusive
+  let inputTotal = inputIsExclusive
     ? Math.max(0, rawInput) + cacheSum
     : (rawInput ?? derivedInputFromTotal ?? fallbackContext)
-  const cacheRead =
+  let cacheRead =
     rawCacheRead !== undefined && inputTotal !== undefined
       ? Math.min(rawCacheRead, inputTotal)
       : rawCacheRead
-  const cacheWrite =
+  let cacheWrite =
     rawCacheWrite !== undefined && inputTotal !== undefined
       ? Math.min(rawCacheWrite, Math.max(0, inputTotal - (cacheRead ?? 0)))
       : rawCacheWrite
-  const noCache =
+  let noCache =
     inputTotal !== undefined
       ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
       : undefined
+  if (fallbackContext !== undefined && inputTotal !== undefined && inputTotal > fallbackContext) {
+    const scale = fallbackContext / inputTotal
+    inputTotal = fallbackContext
+    cacheRead =
+      rawCacheRead !== undefined
+        ? Math.min(Math.round(rawCacheRead * scale), fallbackContext)
+        : undefined
+    cacheWrite =
+      rawCacheWrite !== undefined
+        ? Math.min(Math.round(rawCacheWrite * scale), Math.max(0, fallbackContext - (cacheRead ?? 0)))
+        : undefined
+    noCache = Math.max(0, fallbackContext - (cacheRead ?? 0) - (cacheWrite ?? 0))
+  }
   const outputTotal = rawOutput
   const text =
     outputTotal !== undefined ? Math.max(0, outputTotal - (reasoning ?? 0)) : undefined
@@ -340,6 +427,90 @@ function buildUsage(
     inputTokens: { total: inputTotal, noCache, cacheRead, cacheWrite },
     outputTokens: { total: outputTotal, text, reasoning },
   }
+}
+
+function recordTurnUsageUpdate(turn: ActiveTurn, update: AcpSessionUpdate): void {
+  if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
+    turn.lastContextUsed = update.used
+  }
+  const curr = normalizeAcpUsage(update._meta?.antigravity?.turnUsage)
+  if (!curr) return
+  const prev = turn.lastCumulativeTurnUsage
+  if (!prev) {
+    turn.lastStepUsage = curr
+    turn.lastCumulativeTurnUsage = curr
+    return
+  }
+  if (!isMonotonicCumulative(curr, prev)) {
+    // Server reset / per-step usage mid-turn: rebase so neither input nor output clamps to 0.
+    turn.lastStepUsage = curr
+    turn.lastCumulativeTurnUsage = curr
+    turn.flushedCumulativeTurnUsage = undefined
+    return
+  }
+  if (!hasPositiveDelta(curr, prev)) {
+    // Duplicate usage_update with identical cumulative values; keep the previous step usage.
+    return
+  }
+  turn.lastStepUsage = diffNormalizedUsage(curr, prev)
+  turn.lastCumulativeTurnUsage = curr
+}
+
+function resolveFlushUsage(turn: ActiveTurn): LanguageModelV3Usage {
+  const stepUsage = turn.lastStepUsage
+  if (!stepUsage) return buildUsage()
+  const cumulative = turn.lastCumulativeTurnUsage
+  const outputSource = cumulative
+    ? diffNormalizedUsage(cumulative, turn.flushedCumulativeTurnUsage)
+    : stepUsage
+  const usage = combineUsageParts(
+    buildUsage(stepUsage, turn.lastContextUsed),
+    buildUsage(outputSource),
+  )
+  if (cumulative) turn.flushedCumulativeTurnUsage = cumulative
+  turn.lastStepUsage = undefined
+  return usage
+}
+
+function resolveStopUsage(turn: ActiveTurn): LanguageModelV3Usage {
+  const promptUsage = normalizeAcpUsage(turn.promptResult?.usage)
+  const lastCum = turn.lastCumulativeTurnUsage
+  const lastStep = turn.lastStepUsage
+  let finalStepUsage: NormalizedAcpUsage | undefined
+  let outputSource: NormalizedAcpUsage | undefined
+
+  if (promptUsage) {
+    if (lastCum) {
+      if (hasPositiveDelta(promptUsage, lastCum)) {
+        finalStepUsage = diffNormalizedUsage(promptUsage, lastCum)
+        outputSource = diffNormalizedUsage(promptUsage, turn.flushedCumulativeTurnUsage)
+      } else if (isMonotonicCumulative(promptUsage, lastCum)) {
+        finalStepUsage = lastStep
+        outputSource = diffNormalizedUsage(promptUsage, turn.flushedCumulativeTurnUsage)
+      } else {
+        // Non-monotonic promptResult (server reset / single-step result): use it as-is.
+        finalStepUsage = promptUsage
+        outputSource = promptUsage
+      }
+    } else {
+      // No usage_update turnUsage metadata arrived; promptResult usage is all we have.
+      finalStepUsage = promptUsage
+      outputSource = promptUsage
+    }
+  } else {
+    finalStepUsage = lastStep
+    outputSource = lastCum
+      ? diffNormalizedUsage(lastCum, turn.flushedCumulativeTurnUsage)
+      : lastStep
+  }
+
+  // usage_update.used is only a fallback cap for servers without turnUsage metadata.
+  // When turnUsage is present, step deltas already describe the final step exactly,
+  // and lastContextUsed can be stale (e.g. final step without a trailing usage_update).
+  return combineUsageParts(
+    buildUsage(finalStepUsage, lastCum ? undefined : turn.lastContextUsed),
+    buildUsage(outputSource),
+  )
 }
 
 function extractToolContentText(update: AcpSessionUpdate): unknown {
@@ -403,6 +574,9 @@ interface ActiveTurn {
   systemHash: string
   toolsHash: string
   lastContextUsed?: number
+  lastCumulativeTurnUsage?: NormalizedAcpUsage
+  lastStepUsage?: NormalizedAcpUsage
+  flushedCumulativeTurnUsage?: NormalizedAcpUsage
   lastStepText: string
   lastStepHadNativeTools: boolean
   readonly nativePromptContent: NativePromptPart[]
@@ -1659,8 +1833,11 @@ class SessionManagerImpl implements AcpSessionManager {
 
     if (turn.entry) {
       turn.entry.lastContextUsed = undefined
-      turn.lastContextUsed = undefined
     }
+    turn.lastContextUsed = undefined
+    turn.lastCumulativeTurnUsage = undefined
+    turn.lastStepUsage = undefined
+    turn.flushedCumulativeTurnUsage = undefined
 
     let pending: Promise<AcpPromptResult>
     try {
@@ -1839,9 +2016,20 @@ class SessionManagerImpl implements AcpSessionManager {
     }
 
     if (kind === "usage_update") {
+      const turn = entry.activeTurn
+      if (
+        sessionId &&
+        entry.process?.acpSessionId &&
+        sessionId !== entry.process.acpSessionId &&
+        sessionId !== turn?.acpSessionId
+      ) {
+        return
+      }
       if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
         entry.lastContextUsed = update.used
-        if (entry.activeTurn) entry.activeTurn.lastContextUsed = update.used
+      }
+      if (turn && !turn.done && !turn.abortedOnApiError) {
+        recordTurnUsageUpdate(turn, update)
       }
       return
     }
@@ -1873,9 +2061,7 @@ class SessionManagerImpl implements AcpSessionManager {
     if (turn.done || turn.abortedOnApiError) return
 
     if (kind === "usage_update") {
-      if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
-        turn.lastContextUsed = update.used
-      }
+      recordTurnUsageUpdate(turn, update)
       return
     }
 
@@ -2244,7 +2430,7 @@ class SessionManagerImpl implements AcpSessionManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified: "tool-calls", raw: "tool_calls" } satisfies LanguageModelV3FinishReason,
-      usage: buildUsage(),
+      usage: resolveFlushUsage(turn),
       providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
     })
     const ctrl = this.detachController(turn)
@@ -2365,7 +2551,7 @@ class SessionManagerImpl implements AcpSessionManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified, raw: stopReason ?? "end_turn" },
-      usage: buildUsage(turn.promptResult?.usage, turn.lastContextUsed),
+      usage: resolveStopUsage(turn),
       providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
     })
 
@@ -2446,7 +2632,7 @@ class SessionManagerImpl implements AcpSessionManager {
       this.emitPart(turn, {
         type: "finish",
         finishReason: { unified: "other", raw: "cancelled" },
-        usage: buildUsage(undefined, turn.lastContextUsed),
+        usage: resolveStopUsage(turn),
         providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
       })
     }

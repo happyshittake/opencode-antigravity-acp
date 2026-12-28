@@ -154,25 +154,32 @@ export interface AcpSessionUpdate {
   readonly locations?: unknown
   readonly used?: number
   readonly size?: number
+  readonly _meta?: {
+    readonly antigravity?: {
+      readonly turnUsage?: AcpUsage
+    }
+  }
   readonly [key: string]: unknown
+}
+
+export interface AcpUsage {
+  readonly inputTokens?: number
+  readonly outputTokens?: number
+  readonly cachedReadTokens?: number
+  readonly cachedWriteTokens?: number
+  readonly thoughtTokens?: number
+  readonly totalTokens?: number
+  readonly input_tokens?: number
+  readonly output_tokens?: number
+  readonly cached_read_tokens?: number
+  readonly cached_write_tokens?: number
+  readonly thought_tokens?: number
+  readonly total_tokens?: number
 }
 
 export interface AcpPromptResult {
   readonly stopReason?: string
-  readonly usage?: {
-    readonly inputTokens?: number
-    readonly outputTokens?: number
-    readonly cachedReadTokens?: number
-    readonly cachedWriteTokens?: number
-    readonly thoughtTokens?: number
-    readonly totalTokens?: number
-    readonly input_tokens?: number
-    readonly output_tokens?: number
-    readonly cached_read_tokens?: number
-    readonly cached_write_tokens?: number
-    readonly thought_tokens?: number
-    readonly total_tokens?: number
-  }
+  readonly usage?: AcpUsage
 }
 
 export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [

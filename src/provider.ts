@@ -82,6 +82,10 @@ function catalogSignature(models: readonly CatalogModel[]): string {
   )
 }
 
+function contextLimitForModel(modelId: string): number {
+  return /^claude-/i.test(modelId) ? 1_000_000 : 1_048_576
+}
+
 function buildModelEntries(models: readonly CatalogModel[], bridgeGeneration: string): Model.Info[] {
   const providerID = Provider.ID.make(ACP_PROVIDER_ID)
   return models.map((m) => ({
@@ -108,7 +112,7 @@ function buildModelEntries(models: readonly CatalogModel[], bridgeGeneration: st
     status: m.hidden ? "deprecated" : "active",
     enabled: true,
     limit: {
-      context: 1048576,
+      context: contextLimitForModel(m.id),
       output: 65536,
     },
   }))

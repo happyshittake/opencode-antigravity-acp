@@ -403,7 +403,11 @@ function runPluginStream(
 }
 
 function makeUsageFakeProcFactory(
-  onPrompt: (onUpdate: ((sid: string, update: any) => void) | undefined, callIndex: number) => Promise<any>,
+  onPrompt: (
+    onUpdate: ((sid: string, update: any) => void) | undefined,
+    callIndex: number,
+    sid: string,
+  ) => Promise<any>,
 ) {
   let sessionSeq = 0
   let promptCalls = 0
@@ -421,9 +425,9 @@ function makeUsageFakeProcFactory(
       notifyCancel: () => {},
       cancel: async () => true,
       dispose: async () => {},
-      prompt: async (_sid: string) => {
+      prompt: async (sid: string) => {
         promptCalls++
-        return onPrompt(opts?.onUpdate, promptCalls)
+        return onPrompt(opts?.onUpdate, promptCalls, sid)
       },
     }) as unknown as AcpProcess
   return { createProc }
@@ -1407,8 +1411,8 @@ describe("Token/context window usage reporting (sessions.ts)", () => {
     for (const used of [0, 1200]) {
       const registry = createSessionRegistry()
       realRegistries.push(registry)
-      const { createProc } = makeUsageFakeProcFactory((onUpdate) => {
-        onUpdate?.("acp-usage", { sessionUpdate: "usage_update", used })
+      const { createProc } = makeUsageFakeProcFactory((onUpdate, _callIndex, sid) => {
+        onUpdate?.(sid, { sessionUpdate: "usage_update", used })
         return Promise.resolve({ stopReason: "end_turn", usage: { ...fullUsage } })
       })
       const plugin = makePlugin({ registry, createProc })
@@ -1428,8 +1432,8 @@ describe("Token/context window usage reporting (sessions.ts)", () => {
 
     const registry = createSessionRegistry()
     realRegistries.push(registry)
-    const { createProc } = makeUsageFakeProcFactory((onUpdate) => {
-      onUpdate?.("acp-usage", { sessionUpdate: "usage_update", used: 0 })
+    const { createProc } = makeUsageFakeProcFactory((onUpdate, _callIndex, sid) => {
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 0 })
       return Promise.resolve({
         stopReason: "end_turn",
         usage: {
@@ -1482,8 +1486,8 @@ describe("Token/context window usage reporting (sessions.ts)", () => {
     for (const c of cases) {
       const registry = createSessionRegistry()
       realRegistries.push(registry)
-      const { createProc } = makeUsageFakeProcFactory((onUpdate) => {
-        onUpdate?.("acp-usage", { sessionUpdate: "usage_update", used: c.usage.totalTokens })
+      const { createProc } = makeUsageFakeProcFactory((onUpdate, _callIndex, sid) => {
+        onUpdate?.(sid, { sessionUpdate: "usage_update", used: c.usage.totalTokens })
         return Promise.resolve({ stopReason: "end_turn", usage: c.usage })
       })
       const parts = await runPluginStream(makePlugin({ registry, createProc }), `ses-usage-excl-${c.id}`, [
@@ -1568,8 +1572,8 @@ describe("Token/context window usage reporting (sessions.ts)", () => {
     {
       const registry = createSessionRegistry()
       realRegistries.push(registry)
-      const { createProc } = makeUsageFakeProcFactory((onUpdate) => {
-        onUpdate?.("acp-usage", { sessionUpdate: "usage_update", used: 4567 })
+      const { createProc } = makeUsageFakeProcFactory((onUpdate, _callIndex, sid) => {
+        onUpdate?.(sid, { sessionUpdate: "usage_update", used: 4567 })
         return Promise.resolve({ stopReason: "end_turn" })
       })
       const parts = await runPluginStream(makePlugin({ registry, createProc }), "ses-usage-b-fallback", [
@@ -1580,8 +1584,8 @@ describe("Token/context window usage reporting (sessions.ts)", () => {
     {
       const registry = createSessionRegistry()
       realRegistries.push(registry)
-      const { createProc } = makeUsageFakeProcFactory((onUpdate) => {
-        onUpdate?.("acp-usage", { sessionUpdate: "usage_update", used: 0 })
+      const { createProc } = makeUsageFakeProcFactory((onUpdate, _callIndex, sid) => {
+        onUpdate?.(sid, { sessionUpdate: "usage_update", used: 0 })
         return Promise.resolve({ stopReason: "end_turn" })
       })
       const parts = await runPluginStream(makePlugin({ registry, createProc }), "ses-usage-b-zero", [
@@ -1589,6 +1593,216 @@ describe("Token/context window usage reporting (sessions.ts)", () => {
       ])
       expect(parts.find((p) => p.type === "finish")?.usage.inputTokens.total).toBeUndefined()
     }
+  })
+
+  const step1TurnUsage = {
+    inputTokens: 2745,
+    outputTokens: 618,
+    cachedReadTokens: 19775,
+    cachedWriteTokens: 0,
+    thoughtTokens: 575,
+    totalTokens: 23138,
+  }
+  const step2TurnUsage = {
+    inputTokens: 5764,
+    outputTokens: 695,
+    cachedReadTokens: 40451,
+    cachedWriteTokens: 0,
+    thoughtTokens: 609,
+    totalTokens: 46910,
+  }
+  const step3TurnUsage = {
+    inputTokens: 8027,
+    outputTokens: 702,
+    cachedReadTokens: 62097,
+    cachedWriteTokens: 0,
+    thoughtTokens: 614,
+    totalTokens: 70826,
+  }
+
+  test("multi-step native tool turn reports final-step input and cumulative output from turnUsage", async () => {
+    const registry = createSessionRegistry()
+    realRegistries.push(registry)
+    const { createProc } = makeUsageFakeProcFactory((onUpdate, _callIndex, sid) => {
+      onUpdate?.(sid, {
+        sessionUpdate: "usage_update",
+        used: 23138,
+        _meta: { antigravity: { turnUsage: step1TurnUsage } },
+      })
+      onUpdate?.(sid, {
+        sessionUpdate: "usage_update",
+        used: 23772,
+        _meta: { antigravity: { turnUsage: step2TurnUsage } },
+      })
+      onUpdate?.(sid, {
+        sessionUpdate: "usage_update",
+        used: 23916,
+        _meta: { antigravity: { turnUsage: step3TurnUsage } },
+      })
+      return Promise.resolve({ stopReason: "end_turn", usage: step3TurnUsage })
+    })
+    const parts = await runPluginStream(makePlugin({ registry, createProc }), "ses-usage-multistep", [
+      { role: "user", content: [{ type: "text", text: "hello" }] },
+    ])
+    const finish = parts.find((p) => p.type === "finish")
+    expect(finish.usage.inputTokens).toEqual({
+      total: 23909,
+      noCache: 2263,
+      cacheRead: 21646,
+      cacheWrite: 0,
+    })
+    expect(finish.usage.outputTokens).toEqual({
+      total: 702,
+      text: 88,
+      reasoning: 614,
+    })
+  })
+
+  test("duplicate trailing usage_update does not zero the last step usage", async () => {
+    const registry = createSessionRegistry()
+    realRegistries.push(registry)
+    const { createProc } = makeUsageFakeProcFactory((onUpdate, _callIndex, sid) => {
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 23138, _meta: { antigravity: { turnUsage: step1TurnUsage } } })
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 23772, _meta: { antigravity: { turnUsage: step2TurnUsage } } })
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 23916, _meta: { antigravity: { turnUsage: step3TurnUsage } } })
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 23916, _meta: { antigravity: { turnUsage: step3TurnUsage } } })
+      return Promise.resolve({ stopReason: "end_turn", usage: step3TurnUsage })
+    })
+    const parts = await runPluginStream(makePlugin({ registry, createProc }), "ses-usage-duplicate", [
+      { role: "user", content: [{ type: "text", text: "hello" }] },
+    ])
+    const finish = parts.find((p) => p.type === "finish")
+    expect(finish.usage.inputTokens.total).toBe(23909)
+    expect(finish.usage.outputTokens.total).toBe(702)
+  })
+
+  test("final step without trailing usage_update is derived from promptResult delta", async () => {
+    const registry = createSessionRegistry()
+    realRegistries.push(registry)
+    const { createProc } = makeUsageFakeProcFactory((onUpdate, _callIndex, sid) => {
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 23138, _meta: { antigravity: { turnUsage: step1TurnUsage } } })
+      return Promise.resolve({ stopReason: "end_turn", usage: step2TurnUsage })
+    })
+    const parts = await runPluginStream(makePlugin({ registry, createProc }), "ses-usage-no-trailing", [
+      { role: "user", content: [{ type: "text", text: "hello" }] },
+    ])
+    const finish = parts.find((p) => p.type === "finish")
+    expect(finish.usage.inputTokens).toEqual({
+      total: 23695,
+      noCache: 3019,
+      cacheRead: 20676,
+      cacheWrite: 0,
+    })
+    expect(finish.usage.outputTokens).toEqual({
+      total: 695,
+      text: 86,
+      reasoning: 609,
+    })
+  })
+
+  test("fallback scaling caps cumulative inputTokens to usage_update.used while preserving cache ratio", async () => {
+    const registry = createSessionRegistry()
+    realRegistries.push(registry)
+    const { createProc } = makeUsageFakeProcFactory((onUpdate, _callIndex, sid) => {
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 45000 })
+      return Promise.resolve({
+        stopReason: "end_turn",
+        usage: {
+          inputTokens: 200000,
+          cachedReadTokens: 1800000,
+          cachedWriteTokens: 0,
+          outputTokens: 5000,
+          thoughtTokens: 1000,
+          totalTokens: 2005000,
+        },
+      })
+    })
+    const parts = await runPluginStream(makePlugin({ registry, createProc }), "ses-usage-scale", [
+      { role: "user", content: [{ type: "text", text: "hello" }] },
+    ])
+    const finish = parts.find((p) => p.type === "finish")
+    expect(finish.usage.inputTokens).toEqual({
+      total: 45000,
+      noCache: 4500,
+      cacheRead: 40500,
+      cacheWrite: 0,
+    })
+    expect(finish.usage.outputTokens).toEqual({
+      total: 5000,
+      text: 4000,
+      reasoning: 1000,
+    })
+  })
+
+  test("non-monotonic turnUsage reset rebases step usage instead of clamping to zero", async () => {
+    const registry = createSessionRegistry()
+    realRegistries.push(registry)
+    const firstStep = {
+      inputTokens: 5000,
+      outputTokens: 600,
+      cachedReadTokens: 10000,
+      cachedWriteTokens: 0,
+      thoughtTokens: 400,
+      totalTokens: 15600,
+    }
+    const resetStep = {
+      inputTokens: 1000,
+      outputTokens: 100,
+      cachedReadTokens: 9000,
+      cachedWriteTokens: 0,
+      thoughtTokens: 40,
+      totalTokens: 10100,
+    }
+    const { createProc } = makeUsageFakeProcFactory((onUpdate, _callIndex, sid) => {
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 15600, _meta: { antigravity: { turnUsage: firstStep } } })
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 10000, _meta: { antigravity: { turnUsage: resetStep } } })
+      return Promise.resolve({ stopReason: "end_turn", usage: resetStep })
+    })
+    const parts = await runPluginStream(makePlugin({ registry, createProc }), "ses-usage-reset", [
+      { role: "user", content: [{ type: "text", text: "hello" }] },
+    ])
+    const finish = parts.find((p) => p.type === "finish")
+    expect(finish.usage.inputTokens).toEqual({
+      total: 10000,
+      noCache: 1000,
+      cacheRead: 9000,
+      cacheWrite: 0,
+    })
+    expect(finish.usage.outputTokens).toEqual({
+      total: 100,
+      text: 60,
+      reasoning: 40,
+    })
+  })
+
+  test("stale usage_update from a mismatched sessionId is ignored", async () => {
+    const registry = createSessionRegistry()
+    realRegistries.push(registry)
+    const { createProc } = makeUsageFakeProcFactory((onUpdate, _callIndex, sid) => {
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 23138, _meta: { antigravity: { turnUsage: step1TurnUsage } } })
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 23772, _meta: { antigravity: { turnUsage: step2TurnUsage } } })
+      onUpdate?.("other-acp-session", {
+        sessionUpdate: "usage_update",
+        used: 23916,
+        _meta: { antigravity: { turnUsage: step3TurnUsage } },
+      })
+      return Promise.resolve({ stopReason: "end_turn", usage: step2TurnUsage })
+    })
+    const parts = await runPluginStream(makePlugin({ registry, createProc }), "ses-usage-stale", [
+      { role: "user", content: [{ type: "text", text: "hello" }] },
+    ])
+    const finish = parts.find((p) => p.type === "finish")
+    expect(finish.usage.inputTokens).toEqual({
+      total: 23695,
+      noCache: 3019,
+      cacheRead: 20676,
+      cacheWrite: 0,
+    })
+    expect(finish.usage.outputTokens).toEqual({
+      total: 695,
+      text: 86,
+      reasoning: 609,
+    })
   })
 
   test("lastContextUsed cleared at start of new turn (no bleed into turn 2)", async () => {
@@ -1634,8 +1848,8 @@ describe("Token/context window usage reporting (sessions.ts)", () => {
   test("quota error after usage_update surfaces a real stream error (no synthetic local status)", async () => {
     const registry = createSessionRegistry()
     realRegistries.push(registry)
-    const { createProc } = makeUsageFakeProcFactory((onUpdate) => {
-      onUpdate?.("acp-usage", { sessionUpdate: "usage_update", used: 7777 })
+    const { createProc } = makeUsageFakeProcFactory((onUpdate, _callIndex, sid) => {
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 7777 })
       return Promise.reject(
         new Error("API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached"),
       )
