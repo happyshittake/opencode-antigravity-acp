@@ -8,6 +8,7 @@ import {
   ACP_INSTRUCTIONS_OPTION,
   ACP_SYSTEM_SEEN_COUNT_OPTION,
   ACP_SYSTEM_SNAPSHOT_OPTION,
+  ACP_SYSTEM_TAIL_ANCHOR_OPTION,
   RUNTIME_INFO_BLOCK,
   composeSystemPromptAppend,
   extractLateSystemAppend,
@@ -16,6 +17,7 @@ import {
   registerInstructions,
   type SystemPartLike,
 } from "../src/instructions.js"
+import { AcpLanguageModel } from "../src/language-model.js"
 
 const OPENCODE_CORE_PROMPT = "You are opencode, an interactive CLI tool that helps users with software engineering tasks."
 const AGENTS_MD = "AGENTS_MD: Follow repository conventions and keep changes minimal."
@@ -315,6 +317,92 @@ describe("extractLateSystemAppend", () => {
     const finalJoined = ["rewritten core", "middle AFTER mutation", stableTail, "late after mutation"].join("\n\n")
     expect(extractLateSystemAppend(finalJoined, snapshot)).toBe("late after mutation")
     expect(extractLateSystemAppend(["rewritten core", "middle AFTER mutation", "missing tail", "late"].join("\n\n"), snapshot)).toBe("")
+  })
+
+  test("anchors on short trailing AGENTS.md (<20 chars) even after Code Mode rewrites system[0]", () => {
+    const corePrompt = "Long original OpenCode core prompt before Code Mode rewrite.".repeat(4)
+    const shortAgents = "Be brief."
+    const snapshot = [corePrompt, shortAgents].join("\n\n")
+    const rewrittenCore = "CODE_MODE_REWRITTEN_CORE with parallel execute instructions.".repeat(3)
+    const finalJoined = [rewrittenCore, shortAgents, "LATE_PLUGIN_RULE"].join("\n\n")
+
+    expect(extractLateSystemAppend(finalJoined, snapshot, shortAgents)).toBe("LATE_PLUGIN_RULE")
+    expect(extractLateSystemAppend(finalJoined, snapshot)).toBe("LATE_PLUGIN_RULE")
+  })
+})
+
+describe("AcpLanguageModel late plugin capture", () => {
+  test("carries late plugin system text through doStream when Code Mode rewrites system[0] after later plugin hook", async () => {
+    const fake = makeFakeCtx({ role: "You are the build agent." })
+    await Effect.runPromise(Effect.scoped(registerInstructions(fake.ctx)))
+    const contextHook = fake.capturedHooks["context"]!
+    const event: any = {
+      sessionID: "s-late",
+      agent: "build",
+      model: { id: "gemini-4-neon", providerID: ACP_PROVIDER_ID },
+      system: [
+        { text: "Original OpenCode core prompt with full tool schema guidance.".repeat(3) },
+        { text: "Be brief." },
+      ],
+      messages: [],
+      options: {},
+    }
+    await Effect.runPromise(contextHook(event))
+
+    // Later plugin runs after our hook, then OpenCode's replaceCodeModeParallel rewrites system[0].
+    event.system.push({ text: "LATE_PLUGIN_AFTER_INSTRUCTIONS_HOOK: follow plugin B rules." })
+    event.system[0] = { text: "REWRITTEN_CODE_MODE_CORE_PROMPT with parallel execution rules." }
+
+    const finalJoined = event.system.map((p: any) => p.text).filter(Boolean).join("\n\n")
+    let captured: any
+    const fakeSessions = {
+      directory: "/tmp",
+      runStream: async (req: any) => {
+        captured = req
+        return new ReadableStream()
+      },
+    }
+    const model = new AcpLanguageModel("gemini-4-neon", fakeSessions as any, {
+      includeDefaultCustomizations: false,
+      mode: "auto",
+    } as any)
+    await model.doStream({
+      prompt: [
+        { role: "system", content: finalJoined },
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+      ],
+      headers: { "x-opencode-session-id": "s-late", "x-opencode-request-kind": "primary" },
+      providerOptions: { [ACP_PROVIDER_ID]: event.options },
+    } as any)
+
+    expect(captured.systemPromptAppend).toContain("LATE_PLUGIN_AFTER_INSTRUCTIONS_HOOK: follow plugin B rules.")
+    expect(countOccurrences(captured.systemPromptAppend, "Be brief.")).toBe(1)
+    expect(captured.systemPromptAppend).not.toContain("REWRITTEN_CODE_MODE_CORE_PROMPT")
+  })
+
+  test("includes system text in prompt[0] when snapshot and instructions options are absent", async () => {
+    let captured: any
+    const fakeSessions = {
+      directory: "/tmp",
+      runStream: async (req: any) => {
+        captured = req
+        return new ReadableStream()
+      },
+    }
+    const model = new AcpLanguageModel("gemini-4-neon", fakeSessions as any, {
+      includeDefaultCustomizations: false,
+      mode: "auto",
+    } as any)
+    await model.doStream({
+      prompt: [
+        { role: "system", content: "LATE_ONLY_SYSTEM_TEXT without prior hook options" },
+        { role: "user", content: [{ type: "text", text: "hi" }] },
+      ],
+      headers: { "x-opencode-session-id": "s-empty-snap", "x-opencode-request-kind": "primary" },
+      providerOptions: { [ACP_PROVIDER_ID]: { [ACP_SYSTEM_SNAPSHOT_OPTION]: "", [ACP_SYSTEM_TAIL_ANCHOR_OPTION]: "" } },
+    } as any)
+
+    expect(captured.systemPromptAppend).toContain("LATE_ONLY_SYSTEM_TEXT without prior hook options")
   })
 })
 

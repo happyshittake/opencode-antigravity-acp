@@ -7,6 +7,7 @@ export const ACP_AGENT_OPTION = "antigravityAgent"
 export const ACP_INSTRUCTIONS_OPTION = "antigravityInstructions"
 export const ACP_SYSTEM_SEEN_COUNT_OPTION = "antigravitySystemSeenCount"
 export const ACP_SYSTEM_SNAPSHOT_OPTION = "antigravitySystemSnapshot"
+export const ACP_SYSTEM_TAIL_ANCHOR_OPTION = "antigravitySystemTailAnchor"
 
 export const RUNTIME_INFO_BLOCK =
   "<runtime_info>You are running in OpenCode through the Antigravity ACP harness. Mention this only when asked.</runtime_info>"
@@ -74,21 +75,32 @@ export function extractLateSystemTexts(prompt: LanguageModelV3Prompt, seenCount?
  * system parts into one leading prompt message, so compare against the captured snapshot
  * rather than system-part indices.
  */
-export function extractLateSystemAppend(finalSystemText: string, snapshot: string): string {
-  if (!snapshot) return ""
-  if (finalSystemText.startsWith(snapshot)) {
+export function extractLateSystemAppend(
+  finalSystemText: string,
+  snapshot: string,
+  tailAnchor?: string,
+): string {
+  if (snapshot && finalSystemText.startsWith(snapshot)) {
     return finalSystemText.slice(snapshot.length).replace(/^\n\n/, "")
   }
 
-  // Code Mode may rewrite system[0], and other plugins may mutate middle parts. Anchor
-  // on our final stable block so only text appended after the snapshot is recovered.
-  const blocks = snapshot.split("\n\n")
-  const lastBlock = blocks.findLast((block) => block.trim().length > 0) ?? ""
-  const anchor = lastBlock.length >= 20 ? lastBlock : snapshot.slice(-Math.min(snapshot.length, 120))
-  if (!anchor) return ""
-  const index = finalSystemText.lastIndexOf(anchor)
-  if (index === -1) return ""
-  return finalSystemText.slice(index + anchor.length).replace(/^\n\n/, "")
+  const afterAnchor = (anchor: string | undefined): string | undefined => {
+    if (!anchor || !anchor.trim()) return undefined
+    const index = finalSystemText.indexOf(anchor)
+    if (index === -1) return undefined
+    return finalSystemText.slice(index + anchor.length).replace(/^\n\n/, "")
+  }
+
+  // Code Mode may rewrite system[0] and other plugins may edit earlier parts. Anchor on
+  // the exact last system part (unmodified by system[0] rewrites), else the last block.
+  const explicit = afterAnchor(tailAnchor)
+  if (explicit !== undefined) return explicit
+
+  if (!snapshot) return ""
+  const lastBlock = snapshot.split("\n\n").findLast((block) => block.trim()) ?? ""
+  const fromBlock = afterAnchor(lastBlock)
+  if (fromBlock !== undefined) return fromBlock
+  return afterAnchor(snapshot.slice(-Math.min(snapshot.length, 120))) ?? ""
 }
 
 export function composeSystemPromptAppend(input: {
@@ -136,6 +148,7 @@ export function registerInstructions(ctx: Plugin.Context): Effect.Effect<void, n
               .map((p) => p.text)
               .filter(Boolean)
               .join("\n\n")
+            event.options[ACP_SYSTEM_TAIL_ANCHOR_OPTION] = event.system.at(-1)?.text ?? ""
           }),
         { providerID: ACP_PROVIDER_ID },
       ),

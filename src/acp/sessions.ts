@@ -195,6 +195,74 @@ function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {
   }
 }
 
+type NativePromptPart = Record<string, any>
+
+function jsonStringify(value: unknown): string {
+  if (typeof value === "string") return value
+  try {
+    return JSON.stringify(value) ?? String(value)
+  } catch {
+    return String(value)
+  }
+}
+
+function isToolResultValue(value: unknown): value is Record<string, any> {
+  if (!value || typeof value !== "object") return false
+  const type = (value as { type?: unknown }).type
+  if (type === "content") return Array.isArray((value as { value?: unknown }).value)
+  return (type === "json" || type === "text" || type === "error") && "value" in value
+}
+
+/**
+ * Matches OpenCode v2.6.7's exact round-trip for a provider-executed tool-result stream part:
+ * `aisdk.ts` (`ToolResultValue.make` + `toolOutput`), `publish-stream-event.ts` (`hostedContent`,
+ * `HOSTED_JSON_RESULT_KEY`), and `to-llm-message.ts` (`completedResult`).
+ */
+export function computeNativeToolResultOutput(nativeResult: unknown, isError: boolean): Record<string, any> {
+  const evResult: Record<string, any> = isToolResultValue(nativeResult)
+    ? nativeResult
+    : { type: isError ? "error" : "json", value: nativeResult }
+
+  if (evResult.type === "error") {
+    const value = {
+      error: { type: "tool.execution", message: jsonStringify(evResult.value) },
+      content: [],
+    }
+    return { type: "text", value: jsonStringify(value) }
+  }
+
+  const content: any[] =
+    evResult.type === "content" && Array.isArray(evResult.value) && evResult.value.length > 0
+      ? evResult.value
+      : [
+          {
+            type: "text",
+            text:
+              evResult.type === "json"
+                ? (JSON.stringify(evResult.value) ?? "null")
+                : jsonStringify(evResult.value),
+          },
+        ]
+
+  const single = content.length === 1 ? content[0] : undefined
+  if (single?.type !== "text") {
+    const mapped = content.map((item: any) => {
+      if (item?.type === "text") return { type: "text", text: item.text }
+      return item
+    })
+    return { type: "content", value: mapped }
+  }
+  if (evResult.type === "json") {
+    try {
+      const parsed = JSON.parse(single.text)
+      return { type: "json", value: parsed }
+    } catch {
+      return { type: "text", value: single.text }
+    }
+  }
+  return { type: "text", value: single.text }
+}
+
 export function extractToolResultsFromPrompt(
   prompt: LanguageModelV3Prompt,
   expectedCallIds: ReadonlySet<string>,
@@ -325,7 +393,7 @@ interface ActiveTurn {
   lastContextUsed?: number
   lastStepText: string
   lastStepHadNativeTools: boolean
-  readonly nativeReplayMessages: LanguageModelV3Prompt
+  readonly nativePromptContent: NativePromptPart[]
   completedNativeToolIds: Set<string>
   prompt: LanguageModelV3Prompt
   openCodeToolNames: ReadonlySet<string>
@@ -886,9 +954,13 @@ class SessionManagerImpl implements AcpSessionManager {
       const stream = this.createBoundStream(entry, turn, request.abortSignal, () => {
         this.dispatchPrompt(turn, blocks, {
           onCompletedRecord: (replyText, hadNative) => {
-            const history = hadNative
-              ? groups([...turn.prompt, ...turn.nativeReplayMessages]).map((group) => ({ hash: group.hash }))
-              : buildCheckpoints(
+            const history =
+              hadNative && turn.nativePromptContent.length > 0
+                ? groups([
+                    ...turn.prompt,
+                    { role: "assistant" as const, content: turn.nativePromptContent as any },
+                  ]).map((group) => ({ hash: group.hash }))
+                : buildCheckpoints(
                   turn.prompt,
                   replyText.trim().length > 0 ? [{ type: "text" as const, text: replyText }] : [],
                 )
@@ -935,7 +1007,7 @@ class SessionManagerImpl implements AcpSessionManager {
       done: false,
       lastStepText: "",
       lastStepHadNativeTools: false,
-      nativeReplayMessages: [],
+      nativePromptContent: [],
       completedNativeToolIds: new Set(),
       ...init,
     }
@@ -1778,15 +1850,12 @@ class SessionManagerImpl implements AcpSessionManager {
   }
 
   private appendNativeReplayText(turn: ActiveTurn, text: string): void {
-    const last = turn.nativeReplayMessages.at(-1)
-    if (last?.role === "assistant" && last.content.length === 1 && last.content[0]?.type === "text") {
-      turn.nativeReplayMessages[turn.nativeReplayMessages.length - 1] = {
-        role: "assistant",
-        content: [{ type: "text", text: last.content[0].text + text }],
-      }
+    const last = turn.nativePromptContent.at(-1)
+    if (last?.type === "text") {
+      last.text = String(last.text) + text
       return
     }
-    turn.nativeReplayMessages.push({ role: "assistant", content: [{ type: "text", text }] })
+    turn.nativePromptContent.push({ type: "text", text })
   }
 
   private handleTurnUpdate(turn: ActiveTurn, update: AcpSessionUpdate): void {
@@ -1883,17 +1952,16 @@ class SessionManagerImpl implements AcpSessionManager {
             : input,
         )
         turn.nativeToolText.set(callId, `${name}\n${update.title ?? ""}\n${JSON.stringify(rawInput)}`)
-        turn.nativeReplayMessages.push({
-          role: "assistant",
-          content: [
-            {
-              type: "tool-call",
-              toolCallId: callId,
-              toolName: displayName,
-              input: JSON.parse(jsonInput),
-              providerExecuted: true,
-            },
-          ],
+        let parsedInput: unknown = jsonInput
+        try {
+          parsedInput = JSON.parse(jsonInput)
+        } catch {}
+        turn.nativePromptContent.push({
+          type: "tool-call",
+          toolCallId: callId,
+          toolName: displayName,
+          input: parsedInput,
+          providerExecuted: true,
         })
         this.emitPart(turn, {
           type: "tool-input-start",
@@ -1920,18 +1988,11 @@ class SessionManagerImpl implements AcpSessionManager {
         const isError = status !== "completed"
         const resultPayload = extractToolContentText(update)
         const nativeResult = (resultPayload ?? { status }) as any
-        turn.nativeReplayMessages.push({
-          role: "tool",
-          content: [
-            {
-              type: "tool-result",
-              toolCallId: callId,
-              toolName: displayName,
-              output: isError
-                ? { type: "text", value: stringifyCompact(nativeResult, Number.POSITIVE_INFINITY) }
-                : { type: "json", value: nativeResult },
-            },
-          ],
+        turn.nativePromptContent.push({
+          type: "tool-result",
+          toolCallId: callId,
+          toolName: displayName,
+          output: computeNativeToolResultOutput(nativeResult, isError),
         })
         this.emitPart(turn, {
           type: "tool-result",
@@ -2159,7 +2220,7 @@ class SessionManagerImpl implements AcpSessionManager {
     // continuation prompt now owns any earlier native replay groups.
     turn.lastStepText = ""
     turn.lastStepHadNativeTools = false
-    turn.nativeReplayMessages.length = 0
+    turn.nativePromptContent.length = 0
 
     this.emitPart(turn, {
       type: "finish",

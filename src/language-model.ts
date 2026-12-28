@@ -11,11 +11,10 @@ import type { AcpRunRequest, AcpSessionManager } from "./acp/sessions.js"
 import {
   ACP_AGENT_OPTION,
   ACP_INSTRUCTIONS_OPTION,
-  ACP_SYSTEM_SEEN_COUNT_OPTION,
   ACP_SYSTEM_SNAPSHOT_OPTION,
+  ACP_SYSTEM_TAIL_ANCHOR_OPTION,
   composeSystemPromptAppend,
   extractLateSystemAppend,
-  extractLateSystemTexts,
 } from "./instructions.js"
 import { readAcpPreamble } from "./preamble.js"
 import { ACP_PROVIDER_ID } from "./provider.js"
@@ -70,8 +69,10 @@ export class AcpLanguageModel implements LanguageModelV3 {
       typeof po[ACP_INSTRUCTIONS_OPTION] === "string" ? (po[ACP_INSTRUCTIONS_OPTION] as string) : undefined
     const snapshot =
       typeof po[ACP_SYSTEM_SNAPSHOT_OPTION] === "string" ? (po[ACP_SYSTEM_SNAPSHOT_OPTION] as string) : ""
-    const seenCount =
-      typeof po[ACP_SYSTEM_SEEN_COUNT_OPTION] === "number" ? (po[ACP_SYSTEM_SEEN_COUNT_OPTION] as number) : undefined
+    const tailAnchor =
+      typeof po[ACP_SYSTEM_TAIL_ANCHOR_OPTION] === "string"
+        ? (po[ACP_SYSTEM_TAIL_ANCHOR_OPTION] as string)
+        : undefined
     const effort = typeof po.effort === "string" && po.effort.trim() ? po.effort : undefined
 
     const finalSystemText = options.prompt
@@ -79,14 +80,12 @@ export class AcpLanguageModel implements LanguageModelV3 {
       .map((m) => m.content)
       .join("\n\n")
 
-    let lateSystemTexts: string[]
+    let lateSystemTexts: string[] = []
     if (snapshot) {
-      const late = extractLateSystemAppend(finalSystemText, snapshot)
+      const late = extractLateSystemAppend(finalSystemText, snapshot, tailAnchor)
       lateSystemTexts = late.trim() ? [late] : []
-    } else if (instructions !== undefined) {
-      lateSystemTexts = extractLateSystemTexts(options.prompt, seenCount)
-    } else {
-      lateSystemTexts = finalSystemText.trim() ? [finalSystemText] : extractLateSystemTexts(options.prompt)
+    } else if (!instructions && finalSystemText.trim()) {
+      lateSystemTexts = [finalSystemText]
     }
 
     const sourceID =

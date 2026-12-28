@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { ToolResultPart, ToolResultValue } from "@opencode/ai"
 import type {
   LanguageModelV3FunctionTool,
   LanguageModelV3Prompt,
@@ -20,6 +21,7 @@ import { handleAcpPermissionRequest, resolveEffectiveMode } from "../src/acp/per
 import {
   HANDOVER_MS,
   IDLE_MS,
+  computeNativeToolResultOutput,
   createSessionRegistry,
   quotaBucketForModel,
   type AcpRunRequest,
@@ -2456,6 +2458,25 @@ describe("Fix Round 1 regressions", () => {
   })
 })
 
+function completedFromHostedContent(evResult: any): any {
+  if (evResult.type === "content" && Array.isArray(evResult.value) && evResult.value.length > 0) {
+    return contentToCompleted(evResult.value, false)
+  }
+  const text = evResult.type === "json" ? (JSON.stringify(evResult.value) ?? "null") : (typeof evResult.value === "string" ? evResult.value : JSON.stringify(evResult.value))
+  return contentToCompleted([{ type: "text", text }], evResult.type === "json")
+}
+
+function contentToCompleted(content: any[], jsonResult: boolean): any {
+  const single = content.length === 1 ? content[0] : undefined
+  if (single?.type !== "text") return { type: "content", value: content }
+  if (jsonResult) {
+    try {
+      return { type: "json", value: JSON.parse(single.text) }
+    } catch {}
+  }
+  return { type: "text", value: single.text }
+}
+
 describe("final review cross-task regressions", () => {
   test("completed native-only multi-tool turns checkpoint calls, results, and final text for a raw continue", async () => {
     const harness = makeHarness()
@@ -2500,55 +2521,35 @@ describe("final review cross-task regressions", () => {
     await eventually(() => (fake.storageData.get(recordKey)?.history?.length ?? 0) > 1)
     expect(fake.storageData.get(recordKey).interrupted).toBe(false)
 
+    // OpenCode's to-llm-message + aisdk.ts keep provider-executed calls/results inline
+    // in ONE assistant message (ToolCallText-parsed input, toolOutput-mapped result).
+    const emittedNative = firstParts.filter(
+      (part: any) => (part.type === "tool-call" && part.providerExecuted === true) || part.type === "tool-result",
+    ) as any[]
+    const inlineContent: any[] = []
+    for (const part of emittedNative) {
+      if (part.type === "tool-call") {
+        inlineContent.push({
+          type: "tool-call",
+          toolCallId: part.toolCallId,
+          toolName: part.toolName,
+          input: JSON.parse(String(part.input)),
+          providerExecuted: true,
+        })
+      } else {
+        inlineContent.push({
+          type: "tool-result",
+          toolCallId: part.toolCallId,
+          toolName: part.toolName,
+          output: computeNativeToolResultOutput(part.result, Boolean(part.isError)),
+        })
+      }
+    }
+    inlineContent.push({ type: "text", text: "answer1" })
+
     const secondPrompt: LanguageModelV3Prompt = [
       ...firstPrompt,
-      {
-        role: "assistant",
-        content: [
-          {
-            type: "tool-call",
-            toolCallId: "nt-complete-1",
-            toolName: "read",
-            input: { filePath: "/workspace/test/a.txt" },
-            providerExecuted: true,
-          },
-        ],
-      },
-      {
-        role: "tool",
-        content: [
-          {
-            type: "tool-result",
-            toolCallId: "nt-complete-1",
-            toolName: "read",
-            output: { type: "json", value: "file body A" },
-          },
-        ],
-      },
-      {
-        role: "assistant",
-        content: [
-          {
-            type: "tool-call",
-            toolCallId: "nt-complete-2",
-            toolName: "read",
-            input: { filePath: "/workspace/test/b.txt" },
-            providerExecuted: true,
-          },
-        ],
-      },
-      {
-        role: "tool",
-        content: [
-          {
-            type: "tool-result",
-            toolCallId: "nt-complete-2",
-            toolName: "read",
-            output: { type: "json", value: "file body B" },
-          },
-        ],
-      },
-      { role: "assistant", content: [{ type: "text", text: "answer1" }] },
+      { role: "assistant", content: inlineContent },
       { role: "user", content: [{ type: "text", text: "u2 after native tools" }] },
     ]
     const second = await manager.runStream(makeRequest({ sessionID: "s-native-complete", prompt: secondPrompt }))
@@ -2566,6 +2567,56 @@ describe("final review cross-task regressions", () => {
     proc.emit(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer2" } })
     proc.resolvePrompt(sid, { stopReason: "end_turn" })
     await secondDrain
+  })
+
+  test("computeNativeToolResultOutput matches real @opencode/ai ToolResultPart round-trip", () => {
+    const stringify = (v: unknown) => {
+      if (typeof v === "string") return v
+      try {
+        return JSON.stringify(v) ?? String(v)
+      } catch {
+        return String(v)
+      }
+    }
+    const realOutput = (nativeResult: unknown, isError: boolean) => {
+      const evResult = ToolResultValue.make(nativeResult, isError ? "error" : "json")
+      const trp = (
+        evResult.type === "error"
+          ? ToolResultPart.make({
+              id: "t1",
+              name: "read",
+              result: {
+                error: { type: "tool.execution", message: stringify(evResult.value) },
+                content: [],
+              },
+              resultType: "error",
+              providerExecuted: true,
+            } as any)
+          : ToolResultPart.make({
+              id: "t1",
+              name: "read",
+              result: completedFromHostedContent(evResult),
+              providerExecuted: true,
+            } as any)
+      ) as any
+      const r = trp.result
+      if (r.type === "json") {
+        return { type: "json", value: JSON.parse(JSON.stringify(r.value)) }
+      }
+      return { type: "text", value: stringify(r.value) }
+    }
+
+    const cases: ReadonlyArray<readonly [unknown, boolean]> = [
+      ["file body A", false],
+      [{ output: "ok", lines: 3 }, false],
+      [null, false],
+      [{ type: "text", value: "already tagged" }, false],
+      ["boom failed", true],
+      [{ detail: "denied" }, true],
+    ]
+    for (const [value, isError] of cases) {
+      expect(computeNativeToolResultOutput(value, isError)).toEqual(realOutput(value, isError))
+    }
   })
 
   test("primary forks catch up unseen non-ACP turns and changed parent history uses newSession", async () => {
