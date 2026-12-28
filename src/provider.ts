@@ -82,8 +82,11 @@ function catalogSignature(models: readonly CatalogModel[]): string {
   )
 }
 
-function contextLimitForModel(modelId: string): number {
-  return /^claude-/i.test(modelId) ? 1_000_000 : 1_048_576
+function modelLimitsForModel(modelId: string): { readonly context: number; readonly output: number } {
+  if (/^claude-/i.test(modelId)) return { context: 1_000_000, output: 128_000 }
+  if (/^gpt-oss-/i.test(modelId)) return { context: 131_072, output: 131_072 }
+  // Official Gemini API default synchronous output cap is 65,536 tokens.
+  return { context: 1_048_576, output: 65_536 }
 }
 
 function buildModelEntries(models: readonly CatalogModel[], bridgeGeneration: string): Model.Info[] {
@@ -111,10 +114,7 @@ function buildModelEntries(models: readonly CatalogModel[], bridgeGeneration: st
     cost: [],
     status: m.hidden ? "deprecated" : "active",
     enabled: true,
-    limit: {
-      context: contextLimitForModel(m.id),
-      output: 65536,
-    },
+    limit: modelLimitsForModel(m.id),
   }))
 }
 

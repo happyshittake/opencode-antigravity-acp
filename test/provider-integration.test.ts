@@ -294,8 +294,9 @@ describe("1. registerProvider provider catalog", () => {
             ],
           })
           const claude = model("claude-sonnet-5-5")
-          yield* fakeStatus.report({ type: "ready", probe: { models: [live, claude] } })
-          yield* eventually(() => h.providerRecords.get(ACP_PROVIDER_ID)?.models.size === 2)
+          const gptOss = model("gpt-oss-120b-medium")
+          yield* fakeStatus.report({ type: "ready", probe: { models: [live, claude, gptOss] } })
+          yield* eventually(() => h.providerRecords.get(ACP_PROVIDER_ID)?.models.size === 3)
 
           const record = h.providerRecords.get(ACP_PROVIDER_ID)!
           expect(record.provider.id).toBe(ACP_PROVIDER_ID)
@@ -312,7 +313,8 @@ describe("1. registerProvider provider catalog", () => {
           expect(m.status).toBe("active")
           expect(m.enabled).toBe(true)
           expect(m.limit).toEqual({ context: 1048576, output: 65536 })
-          expect(record.models.get("claude-sonnet-5-5")!.limit).toEqual({ context: 1000000, output: 65536 })
+          expect(record.models.get("claude-sonnet-5-5")!.limit).toEqual({ context: 1000000, output: 128000 })
+          expect(record.models.get("gpt-oss-120b-medium")!.limit).toEqual({ context: 131072, output: 131072 })
           expect(m.capabilities.tools).toBe(true)
           expect(m.variants).toEqual([
             { id: "low", settings: { effort: "low" } },
@@ -320,10 +322,18 @@ describe("1. registerProvider provider catalog", () => {
             { id: "fallback-id", settings: { effort: "fallback-id" } },
           ])
 
-          expect(handle.getModels().map((x) => x.id)).toEqual(["gemini-neon", "claude-sonnet-5-5"])
+          expect(handle.getModels().map((x) => x.id)).toEqual([
+            "gemini-neon",
+            "claude-sonnet-5-5",
+            "gpt-oss-120b-medium",
+          ])
           const persisted = h.storageData.get("antigravity-acp:model-catalog:v2") as any
           expect(persisted).toBeDefined()
-          expect(persisted.models.map((x: any) => x.id)).toEqual(["gemini-neon", "claude-sonnet-5-5"])
+          expect(persisted.models.map((x: any) => x.id)).toEqual([
+            "gemini-neon",
+            "claude-sonnet-5-5",
+            "gpt-oss-120b-medium",
+          ])
         }),
       ),
     )
