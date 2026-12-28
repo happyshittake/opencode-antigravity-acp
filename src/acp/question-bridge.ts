@@ -1,4 +1,4 @@
-import type { AcpElicitationRequestParams } from "./acp-client.js"
+import type { AcpElicitationRequestParams } from "./client.js"
 
 /**
  * Bridges Antigravity questions (`ask_question`) to OpenCode's native

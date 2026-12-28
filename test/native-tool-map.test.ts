@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { ACP_PROVIDER_ID, sanitizeForNonAcpModel } from "../src/history-sanitizer.js"
-import { mapNativeTool } from "../src/native-tool-map.js"
+import { mapNativeTool } from "../src/acp/native-tool-map.js"
 
 let previousNativeTools: string | undefined
 beforeEach(() => {

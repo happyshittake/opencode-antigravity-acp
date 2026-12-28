@@ -1,7 +1,6 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { stripUnsafeInternalLines, UNSAFE_INTERNAL_SIGNATURE } from "./history-sanitizer.js"
 
 const MAX_FILE_BYTES = 64 * 1024
 
@@ -37,6 +36,6 @@ export function readAcpPreamble(sessionID: string, directory: string, homeDir = 
 
   const rendered = template.replace(/\{\{(SESSION_ID|DIRECTORY)\}\}/g,
     (_placeholder, key) => key === "SESSION_ID" ? sessionID : directory)
-  const text = (UNSAFE_INTERNAL_SIGNATURE.test(rendered) ? stripUnsafeInternalLines(rendered) : rendered).slice(0, 4000)
+  const text = rendered.slice(0, 4000)
   return text.trim() ? text : undefined
 }

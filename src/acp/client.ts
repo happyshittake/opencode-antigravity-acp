@@ -91,6 +91,14 @@ export interface AcpMcpServerHttp {
   readonly headers?: ReadonlyArray<{ readonly name: string; readonly value: string }>
 }
 
+export interface AcpSystemPromptMeta {
+  readonly antigravity?: {
+    readonly systemPrompt?: {
+      readonly append?: string
+    }
+  }
+}
+
 export interface AcpPermissionOption {
   readonly optionId: string
   readonly name?: string
@@ -394,6 +402,9 @@ export function resolveAcpModelTarget(
 export interface AcpProcessOptions {
   readonly cwd: string
   readonly binaryPath?: string
+  readonly includeDefaultCustomizations?: boolean
+  readonly geminiDir?: string
+  readonly appDataDir?: string
   readonly extraDirs?: readonly string[]
   readonly dangerouslySkipPermissions?: boolean
   readonly onUpdate?: (sessionId: string, update: AcpSessionUpdate) => void
@@ -508,6 +519,27 @@ export function buildAgySpawnOptions(
   }
 }
 
+export function buildAgySpawnArgs(options: AcpProcessOptions): string[] {
+  const args = ["acp", "--stdio", "--process-per-session"]
+  if (options.includeDefaultCustomizations !== true) {
+    args.push("--include-default-customizations=false")
+  }
+  if (options.geminiDir) args.push("--gemini-dir", options.geminiDir)
+  if (options.appDataDir) args.push("--app-data-dir", options.appDataDir)
+  if (options.dangerouslySkipPermissions) {
+    args.push("--dangerously-skip-permissions")
+  }
+  for (const dir of options.extraDirs ?? []) {
+    if (dir) args.push("--add-dir", dir)
+  }
+  return args
+}
+
+export function buildSessionMeta(systemPromptAppend?: string): AcpSystemPromptMeta | undefined {
+  if (!systemPromptAppend?.trim()) return undefined
+  return { antigravity: { systemPrompt: { append: systemPromptAppend } } }
+}
+
 export class AcpProcess {
   private proc: ChildProcessWithoutNullStreams
   private nextId = 1
@@ -521,13 +553,7 @@ export class AcpProcess {
   private binary: string
 
   constructor(private readonly options: AcpProcessOptions) {
-    const args = ["acp", "--stdio", "--process-per-session"]
-    if (options.dangerouslySkipPermissions) {
-      args.push("--dangerously-skip-permissions")
-    }
-    for (const dir of options.extraDirs ?? []) {
-      if (dir) args.push("--add-dir", dir)
-    }
+    const args = buildAgySpawnArgs(options)
 
     const binary = options.binaryPath ?? resolveAgyBinary()
     this.binary = binary
@@ -890,11 +916,14 @@ export class AcpProcess {
   newSession(params: {
     readonly cwd: string
     readonly mcpServers?: readonly AcpMcpServerHttp[]
+    readonly systemPromptAppend?: string
   }): Promise<any> {
     const payload: any = {
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
     }
+    const meta = buildSessionMeta(params.systemPromptAppend)
+    if (meta) payload._meta = meta
     return this.request("session/new", payload, 30_000)
   }
 
@@ -902,13 +931,32 @@ export class AcpProcess {
     readonly sessionId: string
     readonly cwd: string
     readonly mcpServers?: readonly AcpMcpServerHttp[]
+    readonly systemPromptAppend?: string
   }): Promise<any> {
     const payload: any = {
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
     }
+    const meta = buildSessionMeta(params.systemPromptAppend)
+    if (meta) payload._meta = meta
     return this.request("session/resume", payload, 20_000)
+  }
+
+  forkSession(params: {
+    readonly sessionId: string
+    readonly cwd: string
+    readonly mcpServers?: readonly AcpMcpServerHttp[]
+    readonly systemPromptAppend?: string
+  }): Promise<any> {
+    const payload: any = {
+      sessionId: params.sessionId,
+      cwd: params.cwd,
+      mcpServers: params.mcpServers ? [...params.mcpServers] : [],
+    }
+    const meta = buildSessionMeta(params.systemPromptAppend)
+    if (meta) payload._meta = meta
+    return this.request("session/fork", payload, 20_000)
   }
 
   setModel(sessionId: string, modelId: string): Promise<any> {
@@ -999,7 +1047,14 @@ export class AcpProcess {
   }
 
   closeSession(sessionId: string): Promise<any> {
-    return this.request("session/close", { sessionId }, 5_000).catch(() => undefined)
+    return this.request("session/close", { sessionId }, 10_000).catch((err) => {
+      const code =
+        (err as { acpCode?: unknown; code?: unknown } | null | undefined)?.acpCode ??
+        (err as { code?: unknown } | null | undefined)?.code
+      const message = err instanceof Error ? err.message : String(err)
+      if (code === -32601 || /method not found/i.test(message)) return undefined
+      throw err
+    })
   }
 
   async dispose(): Promise<void> {

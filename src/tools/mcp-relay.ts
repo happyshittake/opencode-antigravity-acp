@@ -1,6 +1,5 @@
 import http from "node:http"
 import crypto from "node:crypto"
-import { stripUnsafeInternalLines } from "./history-sanitizer.js"
 
 export interface McpToolDescriptor {
   readonly name: string
@@ -249,7 +248,7 @@ export class McpRelayServer {
       } else if (method === "tools/list") {
         const tools = this.handlers.getTools(sessionID).map((t) => ({
           name: t.name,
-          description: stripUnsafeInternalLines(t.description || "") || `Tool: ${t.name}`,
+          description: t.description || `Tool: ${t.name}`,
           inputSchema: normalizeMcpInputSchema(t.inputSchema),
         }))
         result = { tools }
